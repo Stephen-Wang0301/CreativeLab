@@ -29,6 +29,10 @@ def dependencies():
         sys.path.insert(0, str(VENDORED))
 
 
+class AlreadyRunning(RuntimeError):
+    pass
+
+
 @contextmanager
 def exclusive_root(root):
     root.mkdir(parents=True, exist_ok=True)
@@ -45,7 +49,7 @@ def exclusive_root(root):
                 import fcntl
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
-            raise RuntimeError(f'此数据目录已有服务在运行：{root}') from error
+            raise AlreadyRunning(f'此数据目录已有服务在运行：{root}') from error
         yield
 
 
@@ -69,6 +73,9 @@ def arguments():
     parser.add_argument('--image-provider', default=os.environ.get('STUDY_IMAGE_PROVIDER', ''),
                         help='可选图像插件，格式 模块:函数')
     parser.add_argument('--quick', action='store_true', help='在独立演练数据目录缩短计时')
+    parser.add_argument('--api-lab', action='store_true', help='仅在本机开启独立研究人员生图联调，逐次确认付费')
+    parser.add_argument('--stage-one-live', action='store_true', help='本机独立实测，阶段一两个阶段均调用千问 3.0 标准版')
+    parser.add_argument('--stage-one', action='store_true', help='在全新本机演练目录初始化两阶段预测试')
     parser.add_argument('--no-browser', action='store_true', help='启动时不打开研究后台')
     setup = parser.add_mutually_exclusive_group()
     setup.add_argument('--check', action='store_true', help='检查解释器、依赖、数据目录与端口')
@@ -153,6 +160,20 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     args = arguments()
+    if args.stage_one_live:
+        if (not args.local_only or args.quick or args.stage_one or args.api_lab or args.install_004
+                or args.public_admin or args.tunnel_token_file):
+            raise SystemExit('--stage-one-live 仅限本机独立实测。')
+        args.data = BASE / 'private' / 'stage-one-live'
+        args.image_provider = ''
+        os.environ['CREATIVELAB_LIVE'] = '1'
+    if args.api_lab:
+        if not args.local_only or args.quick or args.stage_one or args.install_004:
+            raise SystemExit('--api-lab 仅限本机独立联调。')
+        args.data = BASE / 'private' / 'image-lab'
+        os.environ['CREATIVELAB_LIVE']='1'
+    if args.stage_one and not (args.quick and args.local_only and not args.install_004):
+        raise SystemExit('--stage-one 只用于 --local-only --quick 演练。')
     if args.quick and not args.install_004:
         args.data = args.data / 'quick-demo'
     args.data = args.data.expanduser().resolve()
@@ -165,8 +186,16 @@ def main():
             check_startup(args)
             return 0
         from study.launch import serve
-        with exclusive_root(args.data):
-            serve(args, BASE)
+        try:
+            with exclusive_root(args.data):
+                serve(args, BASE)
+        except AlreadyRunning:
+            if args.no_browser or not (args.stage_one or args.api_lab or args.stage_one_live):
+                raise
+            # The existing local process owns both the browser login and the access key.
+            (args.data / '_system' / '.open-local-console').touch()
+            print('已请求当前服务打开本机实测。' if args.stage_one_live else '已请求当前服务打开研究后台。')
+            return 0
     except KeyboardInterrupt:
         return 0
     except Exception as error:

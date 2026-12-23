@@ -11,7 +11,7 @@ from waitress import create_server
 from .engine import Study
 from .http import create_apps
 from .images import load_provider
-from .storage import Store
+from .storage import Store, LiveTestStore
 from .tunnel import PublicGateway
 
 
@@ -72,8 +72,33 @@ def serve(args, base):
                'admin_url': admin_url if args.public_admin else None}
     gateway = PublicGateway(args, base, network, local_url, fixed) if proxy_mode else None
     provider = load_provider(args.image_provider)
-    store = Store(args.data)
+    new_demo = getattr(args,'stage_one',False) and not (args.data/'_system'/'study.sqlite3').exists()
+    lab = getattr(args,'api_lab',False)
+    network['api_lab']=lab
+    network['stage_one_demo']=getattr(args,'stage_one',False)
+    new_lab=lab and not (args.data/'_system'/'study.sqlite3').exists()
+    live = getattr(args, 'stage_one_live', False)
+    if live:
+        from .pilot_provider import credential, endpoint, REFERENCE
+        if (host != '127.0.0.1' or network['access'] != 'local' or lab or args.quick
+                or args.data != (base / 'private' / 'stage-one-live').resolve()):
+            raise ValueError('真实生图实测只允许使用本机独立目录和回环地址。')
+        if endpoint() != (REFERENCE, 'sync') or not credential():
+            raise ValueError('未读取到本机千问接口配置，请检查加密密钥和工作空间设置。')
+    network['stage_one_live'] = live
+    new_live = live and not (args.data / '_system' / 'study.sqlite3').exists()
+    store = LiveTestStore(args.data) if live else Store(args.data)
     study = Study(store, quick=args.quick, image_name=args.image_provider, provider=provider)
+    if new_lab:
+        from .pilot_protocol import template
+        study.change_settings('pilot',dict(op='recruiting',value=False))
+        study.change_settings('pilot',dict(op='save_draft',protocol=template(),
+            editor_version=study.settings('pilot',False)['editor_version']))
+    if new_demo or new_live:
+        from .pilot_protocol import template1221
+        study.change_settings('pilot',dict(op='recruiting',value=False))
+        study.change_settings('pilot',dict(op='revision',protocol=template1221()))
+        study.change_settings('pilot',dict(op='recruiting',value=True))
     participant, admin = create_apps(study, network)
     public_options = dict(trusted_proxy='127.0.0.1', trusted_proxy_count=1,
                           trusted_proxy_headers={'x-forwarded-proto'}) if proxy_mode else {}
@@ -89,15 +114,30 @@ def serve(args, base):
 
     stop = threading.Event()
 
+    console_request = args.data / '_system' / '.open-local-console'
+    def open_console():
+        webbrowser.open(admin_url + '#key=' + store.admin_key)
+        if live:
+            webbrowser.open(local_url + '/p/pilot/')
+
+    local_console = lab or network['stage_one_demo'] or live
+    if local_console:
+        console_request.unlink(missing_ok=True)
+
     def background():
         while not stop.wait(2):
             try:
+                if local_console and console_request.is_file():
+                    console_request.unlink()
+                    open_console()
                 study.tick()
             except Exception:
                 logging.exception('后台同步未完成，将自动重试。')
 
     print(f'研究后台  {admin_url}', flush=True)
     print(f'本机预览  {local_url}/p/pilot/', flush=True)
+    if live:
+        print('本机实测 · 千问 3.0 标准版 · 提交生成会产生真实 API 费用，每个阶段一张。', flush=True)
     if network['lan_url']:
         print(f'局域网    {network["lan_url"]}', flush=True)
     if fixed:
@@ -119,8 +159,7 @@ def serve(args, base):
         for thread in threads:
             thread.start()
         if not args.no_browser:
-            threading.Thread(target=webbrowser.open, args=(admin_url + '#key=' + store.admin_key,),
-                             daemon=True).start()
+            threading.Thread(target=open_console, daemon=True).start()
         public_server.run()
     finally:
         stop.set()
@@ -128,5 +167,8 @@ def serve(args, base):
             gateway.close()
         public_server.close()
         admin_server.close()
+        study.jobs.close()
         if study.executor:
             study.executor.shutdown(wait=False, cancel_futures=True)
+        if getattr(study, 'previews', None):
+            study.previews.close()

@@ -1,5 +1,6 @@
 """Public source allowlist and credential checks shared by local tooling."""
 
+from contextlib import closing
 import hashlib
 from pathlib import Path, PurePosixPath
 import re
@@ -13,6 +14,12 @@ BAD_PARTS = {'data', 'private', '.runtime', '.git', 'backups', 'logs', 'runtime'
 BAD_SUFFIXES = {'.key', '.pem', '.token', '.sqlite', '.sqlite3', '.db', '.pyc', '.pyd'}
 
 
+# Public task illustration: pin only the reviewed, masked asset. No generic image rule.
+STUDY_ASSETS = {
+    'study/web/placement1221.png': 'd665a3c5ee0bd18c547d5b130e49c124dfa80b7a1a50ddf0c1979d533764c17a',
+}
+
+
 def allowed(name):
     path = PurePosixPath(name)
     if (path.is_absolute() or '\\' in name or ':' in name or '..' in path.parts
@@ -23,7 +30,10 @@ def allowed(name):
         return name in ROOT_FILES or path.suffix == '.bat'
     parent, suffix = path.parts[0], path.suffix
     if parent == 'study':
-        return suffix in {'.py', '.js', '.css', '.html', '.json'}
+        # Standalone HTML files on a host are outside the experiment release.
+        if suffix == '.html':
+            return name in {'study/web/participant.html', 'study/web/research.html'}
+        return suffix in {'.py', '.js', '.css', '.json'} or name in STUDY_ASSETS
     if parent == 'tests':
         return len(path.parts) == 2 and suffix == '.py'
     if parent == 'deployment':
@@ -50,7 +60,8 @@ def private_values(root):
     """Read local private values for exact-match checks; never display them."""
     values = set()
     for folder in (root / 'data/_system', root / 'data/quick-demo/_system', root / 'private',
-                   root / '.runtime/migration-final/private',
+                   root / '.runtime/stage-one/quick-demo/_system', root / 'private/stage-one-live/_system',
+                   root / 'private/image-lab/_system', root / '.runtime/migration-final/private',
                    root / '.runtime/server-migration-20261118-141801/private'):
         if not folder.is_dir():
             continue
@@ -61,7 +72,8 @@ def private_values(root):
                     values.add(value)
         database = folder / 'study.sqlite3'
         if database.is_file():
-            with sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True) as db:
+            # Active local pilots may still have the schema and invitations in their WAL.
+            with closing(sqlite3.connect(database.resolve().as_uri() + '?mode=ro', uri=True)) as db:
                 for row in db.execute('SELECT invite FROM modes'):
                     if row[0] and len(row[0]) >= 12:
                         values.add(row[0].encode())
@@ -69,6 +81,7 @@ def private_values(root):
 
 
 PATTERNS = [
+    re.compile(rb'\bsk-[A-Za-z0-9._-]{20,}'),
     re.compile(rb'-----BEGIN (?:OPENSSH |RSA |EC |DSA )?PRIVATE KEY-----'),
     re.compile(rb'\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b'),
     re.compile(rb'\beyJ[A-Za-z0-9_-]{60,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b'),
@@ -82,6 +95,8 @@ def check_contents(files, values=()):
     for name, content in files:
         if not allowed(name):
             errors.append((name, 'path is outside the public source allowlist'))
+        elif name in STUDY_ASSETS and digest(content) != STUDY_ASSETS[name]:
+            errors.append((name, 'unexpected study illustration content'))
         elif any(value in content for value in values) or any(p.search(content) for p in PATTERNS):
             errors.append((name, 'possible private credential or invitation'))
     return errors

@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from version_policy import allowed, digest
+from version_policy import allowed, check_contents, digest
 
 
 def source(root):
@@ -74,6 +74,8 @@ def read_archive(path, release=False):
             if not allowed(name):
                 raise RuntimeError('The archive contains a private or unexpected path: ' + name)
             files[name] = archive.read(member)
+            if check_contents([(name, files[name])]):
+                raise RuntimeError('Invalid source asset or possible private content: ' + name)
     if 'run.py' not in files or 'study/http.py' not in files:
         raise RuntimeError('The archive is missing the application source.')
     if release and (not manifest or manifest.get('files') != fingerprints(files)):
@@ -172,17 +174,36 @@ def preflight(root, files):
 
 def check_data_compatibility(root, files):
     """Old engines cannot safely handle a frozen timer or a sealed restart."""
-    if ('study/participation.py' in files and b"'restarted'" in files.get('study/engine.py', b'')):
+    supports_pause = 'study/participation.py' in files and b"'restarted'" in files.get('study/engine.py', b'')
+    supports_flow = 'study/flow.py' in files and b'phase_rules' in files.get('study/engine.py', b'')
+    supports_pilot = 'study/pilot.py' in files and b'pilot.handle' in files.get('study/engine.py', b'')
+    supports_materials = (b'release_protocols' in files.get('study/storage.py', b'')
+                          and b"state.get('enrolled_release'" in files.get('study/engine.py', b''))
+    if supports_pause and supports_flow and supports_pilot and supports_materials:
         return
     for name in ('data', 'data/quick-demo'):
         path = root / name / '_system/study.sqlite3'
         if not path.is_file():
             continue
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-            row = db.execute('''SELECT 1 FROM participants WHERE
-                json_type(data,'$.pause')='object' OR json_extract(data,'$.phase')='restarted' LIMIT 1''').fetchone()
-        if row:
-            raise RuntimeError('Target code cannot read paused/restarted attempts. Prepare a compatible code version; live records were not changed.')
+            if not supports_materials and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='release_protocols'").fetchone():
+                if db.execute('SELECT 1 FROM release_protocols LIMIT 1').fetchone():
+                    raise RuntimeError('Target code cannot preserve release-specific pilot materials and timing.')
+            if not supports_pilot:
+                for table in ('revisions','protocol_drafts'):
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                        if db.execute(f"SELECT 1 FROM {table} WHERE json_extract(protocol,'$.schema')='creative-3r-v1' LIMIT 1").fetchone():
+                            raise RuntimeError('Target code cannot run three-round pilot protocols.')
+            if not supports_pause:
+                row = db.execute('''SELECT 1 FROM participants WHERE
+                    json_type(data,'$.pause')='object' OR json_extract(data,'$.phase')='restarted' LIMIT 1''').fetchone()
+                if row:
+                    raise RuntimeError('Target code cannot read paused/restarted attempts. Prepare a compatible code version; live records were not changed.')
+            if not supports_flow and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='revisions'").fetchone():
+                row = db.execute("SELECT 1 FROM revisions WHERE json_type(protocol,'$.flow')='object' LIMIT 1").fetchone()
+                if row:
+                    raise RuntimeError('Target code cannot execute published flow rules. Prepare a compatible code version; live records were not changed.')
 
 
 def apply(root, service_name, files, manifest, expected):

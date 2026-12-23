@@ -13,8 +13,13 @@ from werkzeug.exceptions import HTTPException
 from .engine import MODES, PID_FORMAT, TOKEN_FORMAT, StudyError
 from .research import Research, TASKS
 from .access import PERSONAL_TOKEN
+from .preview import PreviewManager
+from .pilot_jobs import SAFE
+from .pilot import image_allowed
 
 WEB = os.path.join(os.path.dirname(__file__), 'web')
+REWARD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          'private', 'participant-assets')
 IMAGE_FILE = re.compile(r'^r[12]-[12]-[a-f0-9]{24}\.(png|jpg|webp)$')
 ADMIN_COOKIE = 'creative_research'
 ADMIN_PATH = '/research/'
@@ -43,6 +48,18 @@ def create_apps(study, network):
     public = Flask('creative_participant', static_folder=None)
     admin = Flask('creative_research', static_folder=None)
     research = Research(study)
+    live = study.local_live and network.get('stage_one_live') and network.get('access') == 'local'
+    study.local_picker = bool(study.jobs.demo and network.get('stage_one_demo') and network.get('quick')
+                              and network.get('access') == 'local' and study.store.root.name == 'quick-demo')
+    if study.local_live and not live:
+        raise ValueError('实测数据只能用于本机实测入口。')
+    if live:
+        public.config['TRUSTED_HOSTS'] = ['localhost', '127.0.0.1']
+    suffix = ('_stage_one_live' if live else '_lab' if network.get('api_lab')
+              else '_stage_one' if network.get('stage_one_demo') else '')
+    admin_cookie = ADMIN_COOKIE + suffix
+    participant_prefix = 'creative' + suffix + '_'
+    study.previews = PreviewManager(study)
     public.config.update(MAX_CONTENT_LENGTH=32 * 1024)
     admin.config.update(MAX_CONTENT_LENGTH=4 * 1024 * 1024)
     admin.config['TRUSTED_HOSTS'] = ['localhost', '127.0.0.1']
@@ -67,8 +84,8 @@ def create_apps(study, network):
             raise StudyError('研究后台仅在实验电脑上开放。', 403)
         if admin_host and request.host.split(':')[0].lower() == admin_host and not request.is_secure:
             raise StudyError('请通过 HTTPS 登录研究后台。', 403)
-        if request.path.startswith('/research/api/') and request.path != '/research/api/login':
-            supplied = request.cookies.get(ADMIN_COOKIE, '')
+        if (request.path.startswith('/research/api/') or request.path.startswith('/research/preview/')) and request.path != '/research/api/login':
+            supplied = request.cookies.get(admin_cookie, '')
             if admin_host:
                 try:
                     supplied = signer.unsign(supplied, max_age=ADMIN_SESSION_SECONDS).decode('ascii')
@@ -89,6 +106,9 @@ def create_apps(study, network):
                                        "img-src 'self'; object-src 'none'; base-uri 'none'; "
                                        "frame-ancestors 'none'; form-action 'self'",
         })
+        if request.path.startswith('/research/preview/'):
+            response.headers['X-Frame-Options'] = 'SAMEORIGIN'
+            response.headers['Content-Security-Policy'] = response.headers['Content-Security-Policy'].replace("frame-ancestors 'none'", "frame-ancestors 'self'")
         return response
 
     def study_error(error):
@@ -106,6 +126,10 @@ def create_apps(study, network):
 
     @public.before_request
     def public_scope():
+        if live and (request.remote_addr != '127.0.0.1' or (request.view_args or {}).get('mode', 'pilot') != 'pilot'):
+            raise StudyError('此入口仅限本机阶段一实测。', 404)
+        if network.get('api_lab') and request.path!='/healthz':
+            raise StudyError('接口联调没有被试入口。',404)
         if network.get('access') == 'pilot_tunnel' and request.view_args and request.view_args.get('mode') == 'formal':
             raise StudyError('临时公网入口用于预试。', 404)
 
@@ -125,7 +149,7 @@ def create_apps(study, network):
 
     @public.get('/assets/<name>')
     def public_assets(name):
-        if name not in ('common.js', 'participant.js', 'style.css'):
+        if name not in ('common.js', 'participant.js', 'style.css','pilot.js','pilot.css','placement1221.png'):
             raise StudyError('找不到此资源。', 404)
         return send_from_directory(WEB, name)
 
@@ -148,21 +172,46 @@ def create_apps(study, network):
         if personal:
             if not personal['participant']:
                 return ''
-            token = (request.cookies.get('creative_' + mode + '_i_' + personal['id'])
-                     or request.cookies.get('creative_' + mode, ''))
+            token = (request.cookies.get(participant_prefix + mode + '_i_' + personal['id'])
+                     or request.cookies.get(participant_prefix + mode, ''))
             if token:
                 with study.store.lock:
                     row = study.authenticate(study.store.db, mode, token)
                     if row['id'] != personal['participant']:
                         return ''
             return token
-        return request.cookies.get('creative_' + mode, '')
+        return request.cookies.get(participant_prefix + mode, '')
 
     def session_cookie(response, mode, token, invite=None):
         personal = personal_scope(mode, invite)
-        name = 'creative_' + mode + ('_i_' + personal['id'] if personal else '')
+        name = participant_prefix + mode + ('_i_' + personal['id'] if personal else '')
         response.set_cookie(name, token, httponly=True,
                             secure=request.is_secure, samesite='Lax', max_age=60*60*24*30, path=f'/p/{mode}/')
+        return response
+
+    def local_stage_one(mode):
+        demo = study.jobs.demo and network.get('stage_one_demo') and network.get('quick')
+        return bool(mode == 'pilot' and (live or demo) and network.get('access') == 'local'
+                    and request.remote_addr == '127.0.0.1'
+                    and request.host.partition(':')[0] in ('127.0.0.1', 'localhost'))
+
+    repeat_cookie = participant_prefix + 'pilot_latest'
+
+    @public.post('/p/<mode>/api/repeat')
+    def repeat_demo(mode):
+        if not local_stage_one(mode):
+            raise StudyError('此入口仅限本机阶段一演练。', 404)
+        body = same_origin_json()
+        target = body.get('target_revision')
+        source = request.headers.get('X-Study-Invitation', '') if target is not None else ''
+        invitation = study.access.reserve_demo_repeat(
+            '' if source else participant_token(mode), body.get('previous_id'),
+            target_revision=target, invite=source)
+        response = jsonify(invite=invitation)
+        # Only the bare local entry follows the latest rehearsal. Existing personal
+        # links and their scoped session cookies continue to address their own records.
+        response.set_cookie(repeat_cookie, invitation, httponly=True, secure=request.is_secure,
+                            samesite='Strict', path='/p/pilot/api/entry', max_age=60*60*24*30)
         return response
 
     @public.post('/p/<mode>/api/entry')
@@ -172,22 +221,59 @@ def create_apps(study, network):
         header_invite = request.headers.get('X-Study-Invitation', '')
         if header_invite and header_invite != invite:
             raise StudyError('邀请上下文不一致，请重新打开完整邀请链接。', 403)
+        options = {}
+        if local_stage_one(mode):
+            options['local_stage_one'] = True
+            if live:
+                options['local_live'] = True
+            if study.local_picker:
+                options['local_picker'] = True
+            implicit = not invite or body.get('from_tab') is True
+            if not invite:
+                latest = request.cookies.get(repeat_cookie)
+                if latest:
+                    try:
+                        if personal_scope(mode, latest):
+                            invite = options['local_invite'] = latest
+                    except StudyError:
+                        pass  # An expired or disabled invitation must not block the bare URL.
+            if implicit and body.get('continue_previous') is not True:
+                try:
+                    switch = study.access.local_upgrade(
+                        request.cookies.get(participant_prefix + mode, ''), invite)
+                except StudyError as error:
+                    if error.status != 401:
+                        raise
+                else:
+                    if switch:
+                        return jsonify(**switch, **options)
         try:
             token = participant_token(mode, invite)
             if token:
-                return jsonify(view=study.view(mode, token))
+                return jsonify(view=study.view(mode, token), **options)
         except StudyError as error:
             if error.status != 401:
                 raise
         personal = personal_scope(mode, invite)
         token = study.access.claim(mode, invite) if personal else None
         if token:
-            return session_cookie(jsonify(view=study.view(mode, token)), mode, token, invite)
-        return jsonify(landing=study.landing(mode, invite))
+            return session_cookie(jsonify(view=study.view(mode, token), **options), mode, token, invite)
+        return jsonify(landing=study.landing(mode, invite), **options)
+
+    @public.post('/p/<mode>/api/local-test/join')
+    def join_live(mode):
+        if not (live or study.local_picker) or not local_stage_one(mode):
+            raise StudyError('此入口仅限本机实测。', 404)
+        body = same_origin_json()
+        return enroll(mode, body, test_group=body.get('test_group'))
 
     @public.post('/p/<mode>/api/join')
     def join(mode):
-        body = same_origin_json()
+        if live:
+            raise StudyError('请刷新后从本机实测入口开始。', 409)
+        return enroll(mode, same_origin_json())
+
+    def enroll(mode, body, **options):
         context = request.headers.get('X-Study-Invitation')
         if context and context != body.get('invite'):
             raise StudyError('邀请上下文不一致，请重新打开完整邀请链接。', 403)
@@ -200,7 +286,13 @@ def create_apps(study, network):
                     raise
             else:
                 return jsonify(view=existing)
-        pid, code, token = study.join(mode, body)
+        if local_stage_one(mode) and body.get('invite') == '':
+            # A fresh browser visiting the local URL has no invitation fragment.
+            with study.store.lock:
+                record = study.mode_status(study.store.db, mode)
+                if record['revision'] and study.landing(mode)['pilot']:
+                    body['invite'] = record['invite']
+        pid, code, token = study.join(mode, body, **options)
         view = study.view(mode, token)
         response = jsonify(view=view, resume={'id': pid, 'code': code, 'participant_code': view['participant_code']})
         return session_cookie(response, mode, token, body.get('invite'))
@@ -208,11 +300,20 @@ def create_apps(study, network):
     @public.post('/p/<mode>/api/resume')
     def resume(mode):
         token = study.resume(mode, same_origin_json(), request.headers.get('X-Study-Invitation'))
-        return session_cookie(jsonify(view=study.view(mode, token)), mode, token)
+        return session_cookie(jsonify(view=study.view(mode, token)), mode, token, request.headers.get('X-Study-Invitation'))
 
     @public.get('/p/<mode>/api/state')
     def state(mode):
         return jsonify(study.view(mode, participant_token(mode)))
+
+    def completion_image(view):
+        if view.get('phase') != 'done' or not (view.get('pilot') and view.get('two_stage')):
+            raise StudyError('本次实验尚未完成。', 403)
+        return send_from_directory(REWARD_DIR, 'reward-wechat.png', mimetype='image/png', conditional=False)
+
+    @public.get('/p/pilot/api/reward.png')
+    def reward_image():
+        return completion_image(study.view('pilot', participant_token('pilot')))
 
     @public.post('/p/<mode>/api/action')
     def action(mode):
@@ -220,13 +321,14 @@ def create_apps(study, network):
 
     @public.get('/p/<mode>/api/image/<filename>')
     def participant_image(mode, filename):
-        if not IMAGE_FILE.fullmatch(filename):
+        if not (IMAGE_FILE.fullmatch(filename) or SAFE.fullmatch(filename)):
             raise StudyError('找不到此图片。', 404)
         token = participant_token(mode)
         with study.store.lock:
             row = study.authenticate(study.store.db, mode, token)
             state = json.loads(row['data'])
-            if state['phase'] != 'main_image' or filename not in [
+            allowed=state['phase']=='main_image' or state.get('pilot') and state['phase'] in ('advice','compose','generate','survey')
+            if not allowed or not image_allowed(state) or state.get('pause') or filename not in [
                     item for candidate in state['image']['rounds'] for item in candidate['files']]:
                 raise StudyError('找不到此图片。', 404)
             folder = study.store.participant_path(row) / 'images'
@@ -242,7 +344,7 @@ def create_apps(study, network):
 
     @admin.get('/research/assets/<name>')
     def admin_assets(name):
-        if name not in ('common.js', 'research.js', 'style.css'):
+        if name not in ('common.js', 'research.js', 'designer.js', 'participant.js', 'style.css','pilot.js','pilot.css','placement1221.png','pilot_admin.js','pilot_ratings.js'):
             raise StudyError('找不到此资源。', 404)
         return send_from_directory(WEB, name)
 
@@ -253,7 +355,7 @@ def create_apps(study, network):
             raise StudyError('后台访问密钥有误。', 403)
         response = jsonify(ok=True)
         cookie = signer.sign(admin_signature()).decode('ascii') if admin_host else admin_signature()
-        response.set_cookie(ADMIN_COOKIE, cookie, httponly=True, secure=request.is_secure,
+        response.set_cookie(admin_cookie, cookie, httponly=True, secure=request.is_secure,
                             samesite='Strict', path=ADMIN_PATH,
                             max_age=ADMIN_SESSION_SECONDS if admin_host else None)
         return response
@@ -262,7 +364,7 @@ def create_apps(study, network):
     def logout():
         same_origin_json()
         response = jsonify(ok=True)
-        response.delete_cookie(ADMIN_COOKIE, path=ADMIN_PATH)
+        response.delete_cookie(admin_cookie, path=ADMIN_PATH)
         return response
 
     @admin.get('/research/api/health')
@@ -282,7 +384,7 @@ def create_apps(study, network):
             raise StudyError('后台页面无效。')
         with study.store.lock:
             revision, _ = research.select(mode, request.args.get('revision'))
-            settings = study.settings(mode)
+            settings = study.settings(mode, include_editor=page == 'protocol')
             if page != 'protocol':
                 settings.pop('saved_draft', None)
                 settings.pop('draft', None)
@@ -301,6 +403,100 @@ def create_apps(study, network):
     def create_invitation(mode):
         body = same_origin_json()
         return jsonify(study.access.create(mode, body.get('revision')))
+
+    @admin.post('/research/api/<mode>/flow-inspect')
+    def inspect_flow(mode):
+        body = same_origin_json()
+        with study.store.lock:
+            settings = study.settings(mode, False)
+            return jsonify(study.inspect_protocol(body.get('protocol', {}), settings['active']['protocol'] if settings['active'] else None))
+
+    @admin.post('/research/api/<mode>/previews')
+    def create_preview(mode):
+        return jsonify(study.previews.create(mode, same_origin_json()))
+
+    @admin.get('/research/api/<mode>/previews')
+    def list_previews(mode):
+        with study.store.lock:
+            study.mode_status(study.store.db, mode)
+        return jsonify(previews=study.previews.list(mode))
+
+    @admin.get('/research/preview/<mode>/<ident>/')
+    def preview_page(mode, ident):
+        with study.previews.lock:
+            study.previews.get(mode, ident)
+        with open(os.path.join(WEB, 'participant.html'), encoding='utf-8') as stream:
+            html = stream.read().replace('/assets/', '/research/assets/')
+        return Response(html, mimetype='text/html')
+
+    @admin.post('/research/preview/<mode>/<ident>/api/entry')
+    def preview_entry(mode, ident):
+        same_origin_json()
+        with study.previews.lock:
+            item = study.previews.get(mode, ident)
+            return jsonify(view=item.view(mode, item.preview_meta['token']))
+
+    @admin.get('/research/preview/<mode>/<ident>/api/state')
+    def preview_state(mode, ident):
+        with study.previews.lock:
+            item = study.previews.get(mode, ident)
+            return jsonify(item.view(mode, item.preview_meta['token']))
+
+    @admin.get('/research/preview/pilot/<ident>/api/reward.png')
+    def preview_reward(ident):
+        with study.previews.lock:
+            item = study.previews.get('pilot', ident)
+            return completion_image(item.view('pilot', item.preview_meta['token']))
+
+    @admin.post('/research/preview/<mode>/<ident>/api/action')
+    def preview_action(mode, ident):
+        body = same_origin_json()
+        with study.previews.lock:
+            item = study.previews.get(mode, ident)
+            return jsonify(item.action(mode, item.preview_meta['token'], body))
+
+    @admin.get('/research/preview/<mode>/<ident>/api/image/<filename>')
+    def preview_image(mode,ident,filename):
+        with study.previews.lock:
+            item=study.previews.get(mode,ident)
+            view=item.view(mode,item.preview_meta['token'])
+            files=[h.get('file') for h in view.get('history',[])]+[view.get('final')]
+            if not SAFE.fullmatch(filename) or filename not in files:
+                raise StudyError('找不到此图片。',404)
+            row=Research(item).participant(mode,item.preview_meta['participant'])
+            return send_from_directory(item.store.participant_path(row)/'images',filename)
+
+    @admin.post('/research/api/pilot/resolve/<ident>')
+    def pilot_resolve(ident):
+        b=same_origin_json()
+        return jsonify(study.jobs.resolve(ident,b.get('reason'),b.get('decision')))
+
+    @admin.post('/research/api/pilot/trials')
+    def create_trial():
+        return jsonify(study.jobs.trial(same_origin_json()))
+
+    @admin.post('/research/api/pilot/release-hold')
+    def release_hold():
+        return jsonify(study.jobs.release(same_origin_json().get('scope')))
+
+    @admin.get('/research/api/pilot/trials')
+    def trials():
+        with study.store.lock:
+            db=study.store.db
+            return jsonify(items=study.jobs.entries(db,None)[-50:][::-1],used=study.jobs.total(db,None),
+                          holds=[h for h in study.jobs.holds(db) if h['scope']=='trials'])
+
+    @admin.get('/research/api/pilot/trials/<filename>')
+    def trial_image(filename):
+        if not SAFE.fullmatch(filename):
+            raise StudyError('无效文件。',404)
+        return send_from_directory(study.store.root/'_api_tests',filename)
+
+    @admin.get('/research/api/<mode>/previews/<ident>/raw.zip')
+    def preview_archive(mode, ident):
+        with study.previews.lock:
+            item = study.previews.get(mode, ident)
+            return zip_response(Research(item).raw_zip(mode, pid=item.preview_meta['participant']), 'preview-' + ident + '.zip')
 
     @admin.get('/research/api/<mode>/invitations')
     def list_invitations(mode):
@@ -333,7 +529,10 @@ def create_apps(study, network):
 
     @admin.post('/research/api/<mode>/settings')
     def set_settings(mode):
-        return jsonify(study.change_settings(mode, same_origin_json()))
+        body=same_origin_json()
+        if network.get('api_lab') and body.get('op')!='save_draft':
+            raise StudyError('独立联调不开放发布和招募。',409)
+        return jsonify(study.change_settings(mode,body))
 
     @admin.get('/research/api/<mode>/overview')
     def overview(mode):
@@ -341,7 +540,9 @@ def create_apps(study, network):
 
     @admin.get('/research/api/<mode>/analysis')
     def analysis(mode):
-        return jsonify(research.analysis(mode, request.args.get('revision')))
+        with study.store.lock:
+            revision,_=research.select(mode,request.args.get('revision'))
+            return jsonify(research.analysis(mode,revision))
 
     @admin.get('/research/api/<mode>/analysis.csv')
     def analysis_csv(mode):
@@ -358,7 +559,7 @@ def create_apps(study, network):
 
     @admin.get('/research/api/<mode>/person/<pid>/image/<filename>')
     def person_image(mode, pid, filename):
-        if not IMAGE_FILE.fullmatch(filename):
+        if not (IMAGE_FILE.fullmatch(filename) or SAFE.fullmatch(filename)):
             raise StudyError('找不到此图片。', 404)
         with study.store.lock:
             row = research.participant(mode, pid)
@@ -434,4 +635,6 @@ def create_apps(study, network):
             return participant_wsgi(environ, start_response)
 
         public.wsgi_app = route_public_request
+    from . import pilot_ratings
+    pilot_ratings.install(public, admin, study, network, same_origin_json)
     return public, admin

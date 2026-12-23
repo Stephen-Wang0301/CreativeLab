@@ -4,12 +4,13 @@ STAGES = {'pilot': (0, '预试'), 'formal': (1, '正式')}
 
 # Feature-only releases share a content revision and its participant counter.
 # Increment this for maintenance releases; publishing materials allocates version_no.
-FEATURE_VERSION = 1
+FEATURE_VERSION = 4
 
 
-def release_info(version):
-    return {'release_code': f"{version['version_code']}.{FEATURE_VERSION}",
-            'content_version_code': version['version_code'], 'feature_version': FEATURE_VERSION}
+def release_info(version, feature_base=1):
+    feature = max(1, FEATURE_VERSION - feature_base + 1)
+    return {'release_code': f"{version['version_code']}.{feature}",
+            'content_version_code': version['version_code'], 'feature_version': feature}
 
 
 def version_info(mode, number):

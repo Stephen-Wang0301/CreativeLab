@@ -36,7 +36,12 @@ class Participation:
         if op == 'pause':
             if pause:
                 return
-            if phase in DRAFTS and state['started'] is not None and 'content' in body:
+            if state.get('two_stage'):
+                from .pilot import suspend_view
+                suspend_view(state, now)
+            if state.get('pilot') and 'hidden_at' in state:
+                state['hidden_seconds']=state.get('hidden_seconds',0)+max(0,now-state.pop('hidden_at'))
+            if phase in DRAFTS | {'initial','compose','pre','survey'} and state['started'] is not None and 'content' in body:
                 self.study.handle(db, row, state, revision, {**body, 'op': 'save'}, now)
             page = body.get('page_draft', {})
             if not isinstance(page, dict) or any(not isinstance(v, str) or len(v) > 1500 for v in page.values()):

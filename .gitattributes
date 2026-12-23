@@ -8,4 +8,5 @@
 *.yml text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
+study/web/placement1221.png binary
 .githooks/* text eol=lf

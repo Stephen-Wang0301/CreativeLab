@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-from version_policy import allowed, check_contents, digest, git, private_values, source_files
+from version_policy import STUDY_ASSETS, allowed, check_contents, digest, git, private_values, source_files
 
 BASE = Path(__file__).resolve().parents[1]
 LOCAL = BASE / '.runtime'
@@ -63,7 +63,8 @@ def working():
         path = BASE / name
         if not path.resolve().is_relative_to(BASE) or any(p.is_symlink() for p in [path, *path.parents]):
             raise RuntimeError('Source links are not supported: ' + name)
-        files.append((name, path.read_bytes().replace(b'\r\n', b'\n')))
+        content = path.read_bytes()
+        files.append((name, content if name in STUDY_ASSETS else content.replace(b'\r\n', b'\n')))
     return files
 
 

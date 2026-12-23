@@ -150,13 +150,13 @@ class ParticipationTests(unittest.TestCase):
         self.study.change_settings('pilot', {'op': 'save_draft', 'protocol': draft, 'editor_version': settings['editor_version']})
         Study(self.store, clock=self.clock)
         settings = self.study.settings('pilot')
-        self.assertEqual(settings['active']['release_code'], '0.1.1')
+        self.assertEqual(settings['active']['release_code'], '0.1.4')
         self.assertEqual(settings['next_version'], '0.2.1')
         self.assertNotEqual(settings['active']['protocol']['contact'], draft['contact'])
         self.assertEqual(settings['saved_draft']['contact'], draft['contact'])
         self.assertEqual(self.research.overview('pilot', '0.1.1')['enrolled'], 1)
         self.assertEqual((protocol.read_bytes(), identity.read_bytes()), before)
-        self.assertTrue((protocol.parent / 'releases/0.1.1.json').is_file())
+        self.assertTrue((protocol.parent / 'releases/0.1.4.json').is_file())
 
     def test_pause_preserves_condition_restore_dialog_and_untimed_form_fields(self):
         c = self.client

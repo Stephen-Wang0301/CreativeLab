@@ -5,6 +5,8 @@ import math
 
 from .errors import StudyError
 from .storage import timestamp
+from .flow import phase_rules
+from .pilot_protocol import NAMES as PILOT_NAMES
 
 DRAFTS = {'main_draft', 'main_edit', 'timing_ideas', 'timing_final'}
 TIMED = DRAFTS | {'timing_suggestion'}
@@ -31,9 +33,9 @@ class Recovery:
         if phase == 'incomplete':
             # The engine terminates incomplete attempts when their independent original is missing.
             phase = 'main_draft' if state['main'].get('intent') else 'main_brief'
-        if phase not in NAMES:
+        if phase not in NAMES and phase not in PILOT_NAMES:
             return {'allowed': False, 'reason': '无法可靠判断恢复阶段，请先核对完整记录。'}
-        version = self.store.revision(self.store.db, row['revision'])
+        version = self.store.revision(self.store.db, row['revision'], state.get('enrolled_release', '0.0.0'))
         work = copy.deepcopy(state.get('recovery_work', state['work'])) if state['phase'] == phase else {}
         if phase in DRAFTS and not work:
             work = copy.deepcopy({'main_draft': state['main'].get('original', {}),
@@ -42,11 +44,11 @@ class Recovery:
                                   'timing_final': state['timing'].get('final', {})}.get(phase, {}))
         duration = version['protocol']['durations_seconds'].get(phase)
         remaining = None
-        if phase in TIMED:
+        if phase in TIMED and phase_rules(version['protocol'], phase)['end'] != 'submit':
             remaining = (max(1, math.ceil(state['deadline'] - self.study.clock()))
                 if state['phase'] == phase and state.get('deadline') and state['deadline'] > self.study.clock()
                 else duration)
-        return {'allowed': True, 'phase': phase, 'phase_name': NAMES[phase],
+        return {'allowed': True, 'phase': phase, 'phase_name': PILOT_NAMES.get(phase) or NAMES[phase],
                 'version_code': version['version_code'], 'expected_serial': row['serial'],
                 'seconds_on_start': remaining, 'has_saved_work': bool(work), '_work': work,
                 'reason': '保留已完成阶段、分组和已保存内容，回到中断阶段；开始后按显示的时长继续计时。'}
@@ -74,7 +76,10 @@ class Recovery:
                 raise StudyError(plan['reason'], 409)
             previous = state['phase']
             snapshot = self.store.version(db, pid, now, previous, 'admin_recovery_snapshot', copy.deepcopy(state))
-            self.study.transition(db, pid, state, plan['phase'], now)
+            if state.get('pilot'):
+                state['seq']+=1
+            else:
+                self.study.transition(db, pid, state, plan['phase'], now)
             if plan['phase'] in DRAFTS:
                 state['recovery_work'] = plan['_work']
             if plan['seconds_on_start'] is not None:

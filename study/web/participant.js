@@ -6,28 +6,40 @@
   const exitButton = document.getElementById("exit");
   const pauseButton = document.getElementById("pause");
   const endpoint = location.pathname + "api/";
-  const mode = location.pathname.split("/")[2];
+  const previewMatch = /^\/research\/preview\/(pilot|formal)\/([a-f0-9]{32})\/$/.exec(location.pathname);
+  const mode = previewMatch ? previewMatch[1] : location.pathname.split("/")[2];
+  const storageMode = mode + (previewMatch ? "_preview_" + previewMatch[2] : "");
   const hash = new URLSearchParams(location.hash.slice(1));
   let activeInvite = hash.get("invite") || "";
   try {
-    activeInvite ||= sessionStorage.getItem("invite_" + mode) || "";
-    if (activeInvite) sessionStorage.setItem("invite_" + mode, activeInvite);
+    activeInvite ||= sessionStorage.getItem("invite_" + storageMode) || "";
+    if (activeInvite) sessionStorage.setItem("invite_" + storageMode, activeInvite);
   } catch {}
   if (hash.has("invite")) history.replaceState(null, "", location.pathname);
   const scope = () => /^I([0-9a-f]{24})_[0-9a-f]{64}$/.exec(activeInvite)?.[1] || "shared";
   const cached = (key, value) => {
     try {
-      const name = key === "invite" ? "invite_" + mode : key + "_" + mode + "_" + scope();
+      const name = key === "invite" ? "invite_" + storageMode : key + "_" + storageMode + "_" + scope();
       if (value !== undefined) sessionStorage.setItem(name, value);
       return sessionStorage.getItem(name);
     } catch { return null; }
   };
   let joinNonce = cached("join") || identifier();
   cached("join", joinNonce);
+  function useInvite(value) {
+    activeInvite = value;
+    cached("invite", value);
+    joinNonce = cached("join") || identifier();
+    cached("join", joinNonce);
+  }
   const api = (path, body, options = {}) => requestApi(path, body,
     {...options, headers: {...(options.headers || {}), ...(activeInvite ? {"X-Study-Invitation": activeInvite} : {})}});
   const terminal = new Set(["done", "incomplete", "withdrawn", "restarted"]);
   let state = null;
+  let localStageOne = false;
+  let localLive = false;
+  let localPicker = false;
+  let localSwitch = null;
   let editor = null;
   let saveTimer = null;
   let savePromise = null;
@@ -39,6 +51,7 @@
   let timerNode = null;
   let saveNotice = null;
   let temporaryDialog = null;
+  let recoveryHost = null;
   let pauseDialog = null;
   let restartTimer = null;
 
@@ -76,11 +89,38 @@
   }
 
   function applyState(view, force = false) {
+    if (view.preview) {
+      const banner = document.getElementById("preview-banner");
+      banner.hidden = false;
+      banner.textContent = "调试预览 · 不进入采集数据 · G" + view.preview.group + " · " +
+        (view.preview.timing === "early" ? "早期建议" : "延后建议") + " · " + view.preview.source_version + " · " +
+        (view.preview.speed === "fast" ? "加速演示（阅读最多 3 秒，作答最多 30 秒）" : "方案原计时") +
+        (view.preview.seeded ? " · 前置作答为自动补齐的演示数据" : "");
+      if (view.pilot) banner.textContent = ["定向预览", view.preview.group, view.preview.source_version, "模拟图片", view.preview.speed === "fast" && "加速演示", view.preview.seeded && "前置作答为演示数据"].filter(Boolean).join(" · ");
+      if (window.parent !== window) window.parent.postMessage({type: "creative-preview-state", id: view.preview.id, phase: view.phase,
+        title: view.presentation?.title || view.phase_name}, location.origin);
+    }
+    if (view.local_live && !view.preview) {
+      const banner = document.getElementById("preview-banner");
+      banner.hidden = false;
+      const group = view.requested_group === "random" ? (view.test_group ? "随机分组 · " + view.test_group : "随机分组") : "指定 " + view.requested_group;
+      banner.textContent = "本机实测 · " + group + " · 千问 3.0 标准版 · 真实生图，按次计费";
+    }
+    if (view.pilot && view.demo && !view.preview) {
+      const banner = document.getElementById("preview-banner");
+      banner.hidden = false;
+      banner.textContent = "本机演练 · 模拟图片 · 数据独立保存" + (view.requested_group ?
+        " · " + (view.requested_group === "random" ? "随机分组 " + (view.test_group||"") : "指定 " + view.requested_group) : "");
+    }
+    if (view.pilot && lastRead===0 && !view.pause && !terminal.has(view.phase) && view.hidden!==document.hidden) {
+      api(endpoint+"action",{op:document.hidden?"background":"foreground",command:identifier(),seq:view.seq}).catch(()=>{});
+    }
     const old = state;
     serverDelta = view.now * 1000 - Date.now();
     const changed = !old || old.seq !== view.seq || old.started !== view.started ||
       JSON.stringify(old.pause) !== JSON.stringify(view.pause);
-    const imageChanged = view.phase === "main_image" && JSON.stringify(old?.image) !== JSON.stringify(view.image);
+    const imageChanged = (view.phase === "main_image" && JSON.stringify(old?.image) !== JSON.stringify(view.image)) ||
+      (view.phase === "generate" && (old?.status !== view.status || old?.service_hold !== view.service_hold));
     const restoreChanged = view.phase === "main_edit" && old?.restore_step !== view.restore_step;
     const changedDraft = editor && !editor.dirty && old?.edit_version !== view.edit_version;
     if (!force && !changed && !imageChanged && !restoreChanged && !changedDraft) {
@@ -89,10 +129,11 @@
         return;
       }
       state = view;
+      updateRecoveryControl();
       return;
     }
     if (old && changed && editor?.dirty && old.deadline && Date.now() + serverDelta >= old.deadline * 1000) {
-      notice("计时结束。服务器已封存截止时收到的稿件。", "warn");
+      notice("计时结束。服务器已封存截止时收到的内容。", "warn");
     }
     state = view;
     render();
@@ -160,7 +201,9 @@
       clearTimeout(saveTimer);
       if (editor.dirty) saveTimer = setTimeout(flush, 450);
     });
-    form.append(row(el("button", {class: "button primary", type: "submit"}, "提交本阶段"), saveNotice));
+    const submit = el("button", {class: "button primary", type: "submit", "data-action": "submit", hidden: state.presentation?.end === "timeout"}, state.presentation?.submit_label || "提交本阶段");
+    const actions = row(submit, saveNotice);
+    if (state.presentation?.submit_position === "top") form.prepend(actions); else form.append(actions);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       act("submit", {content: collect()});
@@ -184,6 +227,7 @@
       current.saved = JSON.stringify(content);
       current.dirty = JSON.stringify(current.collect()) !== current.saved;
       state = view;
+      updateRecoveryControl();
       serverDelta = view.now * 1000 - Date.now();
       setSave(current.dirty ? "等待保存…" : "已保存");
       if (current.dirty) saveTimer = setTimeout(flush, 450);
@@ -211,6 +255,8 @@
     const trigger = focused instanceof HTMLButtonElement ? focused :
       (op === "submit" ? workspace.querySelector('button[type="submit"]') : null);
     const caption = trigger?.textContent;
+    const lockedButtons = [...workspace.querySelectorAll("button")].map((node) => [node, node.disabled]);
+    lockedButtons.forEach(([node]) => { node.disabled = true; });
     if (trigger) { trigger.disabled = true; if (op !== "reference") trigger.textContent = "正在处理…"; }
     if (op !== "reference") workspace.setAttribute("aria-busy", "true");
     try {
@@ -238,6 +284,7 @@
       }
       if (error.code === "stale_phase") setTimeout(refresh, 0);
     } finally {
+      lockedButtons.forEach(([node, disabled]) => { if (node.isConnected) node.disabled = disabled; });
       if (trigger) { trigger.disabled = false; trigger.textContent = caption; }
       workspace.setAttribute("aria-busy", "false");
       currentEditor?.setLocked(false);
@@ -386,11 +433,22 @@
     return detail;
   }
 
+  function updateRecoveryControl() {
+    if (!recoveryHost || !state?.recovery_ui) return;
+    const profile = state.recovery_ui;
+    recoveryHost.hidden = profile.available === false;
+    if (recoveryHost.hidden) { recoveryHost.replaceChildren(); return; }
+    if (!recoveryHost.querySelector('[data-action="restore"]'))
+      recoveryHost.replaceChildren(button(profile.label, () => act("restore_open"), "secondary", {"data-action": "restore"}));
+  }
+
   function briefCard() {
     return card("brief", label("任务简报"), el("h2", {}, state.brief.title), p(state.brief.brief, "readable"));
   }
 
   function stageHeader(title, description) {
+    title = state.presentation?.title || title;
+    description = state.presentation?.description || description;
     const timing = state.phase.startsWith("timing_");
     const steps = el("div", {class: "steps", "aria-label": "实验进度"},
       el("span", {class: "step" + (!timing ? " active" : "")}, "任务一　视觉构思"),
@@ -420,7 +478,8 @@
       el("option", {value: "skip"}, "不填写"));
     const form = el("form", {class: "stack"}, el("h2", {}, "选择优先创意意图"), intent,
       first && field("你参与视觉设计或创意项目的经历", experience),
-      el("div", {}, el("button", {type: "submit", class: "button primary"}, "保存选择并继续")));
+      el("div", {"data-action": "submit-row"}, el("button", {type: "submit", class: "button primary"}, state.presentation?.submit_label || "保存选择并继续")));
+    if (state.presentation?.submit_position === "top") form.prepend(form.querySelector('[data-action="submit-row"]'));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const data = new FormData(form);
@@ -444,21 +503,35 @@
     const [title, description] = instructions[phase];
     if (state.started == null) {
       return [stageHeader(title, description), el("div", {class: "two-columns"},
-        card("", el("h2", {}, "准备开始"), p("本阶段限时 " + state.duration + " 秒。点击开始后计时；需要中断时，请点击暂停或按 ESC。直接离开或刷新不会自动暂停。", "lede"),
+        card("", el("h2", {}, "准备开始"), p((state.presentation?.end === "submit" ? "本阶段由你手动提交结束，不自动计时跳转。" : "本阶段限时 " + state.duration + " 秒。") + "需要中断时，请点击暂停或按 ESC。直接离开或刷新不会自动暂停。", "lede"),
           state.chosen && p("你选择的优先意图：" + state.chosen),
-          row(button("开始本阶段", () => act("start"), "primary"))), briefCard())];
+          row(button(state.presentation?.start_label || "开始本阶段", () => act("start"), "primary"))), briefCard())];
     }
     if (phase === "timing_suggestion") {
+      const next = state.presentation?.end !== "timeout" && button(state.presentation?.submit_label || "读完并继续", () => act("submit"), "primary", {disabled: !state.suggestion});
+      const reading = card("", label("AI 建议"), state.suggestion ? p(state.suggestion, "readable") :
+        button(state.suggestion_ui?.open_label || "展开 AI 建议", () => act("suggestion_open"), "primary"),
+        p(state.presentation?.end === "submit" ? "阅读后请点击按钮继续。" : "请保留页面开启，等待计时结束。", "hint"));
+      if (next) { if (state.presentation?.submit_position === "top") reading.prepend(next); else reading.append(next); }
       return [stageHeader(title, description), el("div", {class: "two-columns"},
-        card("", label("AI 建议"), p(state.suggestion, "readable"), p("请保留页面开启，等待计时结束。", "hint")),
-        briefCard())];
+        reading, briefCard())];
     }
     const controls = [];
+    const form = draftForm(phase, state.work || {});
+    const editorCard = card("editor-region", form);
+    editorCard.dataset.region = "editor";
     if (phase === "main_edit") {
-      controls.push(card("", el("h2", {}, "参考与版本"),
-        reference("我的原稿 · " + state.own.title, "own", previewDraft(state.own)),
-        reference("AI 草稿 · " + state.ai.title, "ai", previewDraft(state.ai)),
-        row(button("恢复我的原稿", () => act("restore_open")))));
+      const profile = state.recovery_ui || {label: "恢复我的原稿", references: ["own", "ai"], position: "reference_bottom"};
+      const refs = {own: reference("我的原稿 · " + state.own.title, "own", previewDraft(state.own)),
+        ai: reference("AI 草稿 · " + state.ai.title, "ai", previewDraft(state.ai))};
+      recoveryHost = el("div", {class: "button-row", "data-region": "restore-control"});
+      updateRecoveryControl();
+      const recovery = recoveryHost;
+      const referenceCard = card("reference-region", el("h2", {}, "参考与版本"), profile.references.map((key) => refs[key]));
+      referenceCard.dataset.region = "reference";
+      const area = profile.position.startsWith("editor") ? editorCard : referenceCard;
+      if (profile.position.endsWith("top")) area.prepend(recovery); else area.append(recovery);
+      controls.push(referenceCard);
     } else if (phase === "timing_final") {
       controls.push(card("", el("h2", {}, "回看构思"),
         reference("查看 AI 建议", "suggestion", p(state.suggestion, "readable")),
@@ -466,7 +539,7 @@
           el("div", {class: "stack-sm"}, p(state.ideas.idea1 || "未填写", "readable"), p(state.ideas.idea2 || "未填写", "readable")))));
     }
     return [stageHeader(title, description), el("div", {class: "two-columns"},
-      card("", draftForm(phase, state.work || {})), el("aside", {class: "stack"}, briefCard(), controls))];
+      editorCard, el("aside", {class: "stack"}, briefCard(), controls))];
   }
 
   function restoreDialog() {
@@ -486,7 +559,8 @@
     const reason = el("textarea", {name: "reason", maxlength: 1500, required: true, rows: 4});
     const form = el("form", {class: "stack"}, el("h2", {}, "你是否主动改变了原先的优先意图？"),
       p("你选择的优先意图：" + state.chosen, "subtle"), radios(options, "changed"),
-      field("简要说明原因", reason), row(el("button", {type: "submit", class: "button primary"}, "保存并进入任务二")));
+      field("简要说明原因", reason), row(el("button", {type: "submit", class: "button primary", "data-action": "submit"}, state.presentation?.submit_label || "保存并进入任务二")));
+    if (state.presentation?.submit_position === "top") form.prepend(form.querySelector('[data-action="submit"]').parentElement);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const data = new FormData(form);
@@ -500,18 +574,38 @@
     const generating = image.status === "generating";
     const refinement = el("textarea", {name: "refinement", rows: 3, maxlength: 500, disabled: generating});
     const files = image.rounds.flatMap((round) => round.files);
-    const buttons = files.map((file, i) => el("div", {class: "panel stack-sm"},
-      el("img", {src: endpoint + "image/" + file + (state.access_scope ? "?access=" + state.access_scope : ""), alt: "候选图 " + (i + 1)}),
-      button("提交候选图 " + (i + 1), () => act("image_select", {choice: file}), "secondary", {disabled: generating})));
+    const buttons = files.map((file, i) => {
+      const img = el("img", {src: endpoint + "image/" + file + (state.access_scope ? "?access=" + state.access_scope : ""), alt: "候选图 " + (i + 1)});
+      const pick = button((state.presentation?.submit_label || "提交候选图") + " " + (i + 1), () => act("image_select", {choice: file}), "secondary", {disabled: generating});
+      return el("div", {class: "panel stack-sm"}, ...(state.presentation?.submit_position === "top" ? [pick, img] : [img, pick]));
+    });
     return [stageHeader("选择最终图像", "用已封存的文字方案生成候选图，再选择一张提交。"),
       el("div", {class: "two-columns"}, card("", generating && p("正在生成候选图，请保持页面开启。", "notice inset"),
+        state.preview && p("调试预览不调用图像服务；可检查布局或跳过图像步骤。", "hint"),
         image.status === "failed" && p("刚才的生成未成功。可以重试、选用已有图像或跳过。", "notice warn inset"),
         el("div", {class: "image-grid"}, buttons),
         image.rounds.length === 1 && field("第二轮补充要求（可选）", refinement),
         row(image.rounds.length < 2 && button(image.rounds.length ? "生成第二轮" : "生成两张候选图",
-          () => act("image_generate", {refinement: refinement.value}), "primary", {disabled: generating}),
+          () => act("image_generate", {refinement: refinement.value}), "primary", {disabled: generating || Boolean(state.preview)}),
         button("跳过图像", () => act("image_skip"), "secondary", {disabled: generating}))),
       card("brief", label("已封存文字定稿"), previewDraft(state.final)))];
+  }
+
+  async function repeatDemo(event) {
+    const control = event.currentTarget;
+    if (control.disabled || !localStageOne || !(state?.demo || state?.local_live) || state.preview) return;
+    control.disabled = true;
+    notice("");
+    try {
+      const next = await api(endpoint + "repeat", {previous_id:state.id});
+      activeInvite = next.invite;
+      cached("invite",activeInvite);
+      location.replace(currentLink(activeInvite));
+      location.reload();
+    } catch (error) {
+      control.disabled = false;
+      notice(error.message,"error");
+    }
   }
 
   function render() {
@@ -519,6 +613,7 @@
     closePause();
     clearTimeout(saveTimer);
     editor = null;
+    recoveryHost = null;
     timerNode = null;
     saveNotice = null;
     idNode.hidden = false;
@@ -528,17 +623,50 @@
     document.title = state.title + " · 受试者端";
     let nodes;
     if (terminal.has(state.phase)) {
-      const titles = {done: "实验已提交", withdrawn: "已退出实验", incomplete: "本次实验未完成", restarted: "原任务已存档"};
+      const titles = {done: state.pilot ? "实验结束，感谢您的参与！" : "实验已提交", withdrawn: "已退出实验", incomplete: "本次实验未完成", restarted: "原任务已存档"};
       const descriptions = {
         done: "感谢参与。你的任务记录已经保存，可以关闭页面。",
         withdrawn: "退出状态已经记录。需要联系研究人员时，请提供匿名编号。",
-        incomplete: "独立构思阶段在截止前未收到完整原稿。需要协助时，请提供匿名编号。",
+        incomplete: "独立构思阶段在截止前未收到完整内容。需要协助时，请提供匿名编号。",
         restarted: "你已选择从头开始，这份链接对应的旧记录已封存。请使用重开时生成的新链接继续。",
       };
-      nodes = [card("intro", label("任务结束"), heading(titles[state.phase], descriptions[state.phase]),
-        p(state.participant_code || state.id, "mono key-line"), p(state.contact, "hint readable"),
+      const reward = state.phase === "done" && state.pilot && state.two_stage;
+      const qr = reward && el("figure", {class:"pr-reward"},
+        el("img", {src:endpoint+"reward.png"+(state.access_scope?"?access="+state.access_scope:""),
+          alt:"领取实验酬劳的微信群二维码", onerror:event=>{
+            event.currentTarget.replaceWith(p("二维码暂时无法加载，请通过邀请渠道联系研究人员。", "hint"));
+          }}),
+        el("figcaption", {}, "请扫码加群领取实验酬劳，入群请务必改名为",
+          el("strong", {class:"pr-emphasis"}, "真实姓名+本页实验编号最后三位")));
+      nodes = [card("intro", label("任务结束"), heading(titles[state.phase], reward ? "" : descriptions[state.phase]),
+        p(state.participant_code || state.id, "mono key-line"), qr, p(state.contact, "hint readable"),
         state.phase === "incomplete" && row(button("检查恢复状态", initialize, "primary")),
-        p("如需重新做一次，请向研究人员索取新的个人邀请链接；同一份邀请始终对应同一条记录。", "hint"))];
+        localStageOne && state.pilot && (state.demo || state.local_live) && !state.preview && ["done","withdrawn"].includes(state.phase)
+          ? el("div", {class:"stack-sm"}, row(button("再测一次（新编号）", repeatDemo, "primary")),
+            p("本次记录将保留。领取新编号前可以重新选择分组。", "hint"))
+          : p("如需重新做一次，请向研究人员索取新的个人邀请链接；同一份邀请始终对应同一条记录。", "hint"))];
+    } else if (state.pilot) {
+      nodes = state.pause ? [] : window.PilotPage.create(state, {
+        act, endpoint, refresh, stageRequest,
+        current: () => state, busy: () => actionBusy || !!pauseDialog || !!temporaryDialog?.open,
+        register: (form, collect, status) => {
+          saveNotice = status;
+          const controls = [...form.querySelectorAll("input,textarea,select")];
+          editor = {collect, dirty:false, saved:JSON.stringify(collect()), setLocked:locked => {
+            for (const item of controls) {
+              if (item.matches("textarea,input[type=text]")) item.readOnly = locked;
+              else item.disabled = locked;
+            }
+          }};
+          form.addEventListener("input", () => {
+            editor.dirty = JSON.stringify(collect()) !== editor.saved;
+            setSave(editor.dirty ? "等待保存…" : "已保存");
+            clearTimeout(saveTimer);
+            if (editor.dirty) saveTimer = setTimeout(flush, 400);
+          });
+          form.addEventListener("submit", e => {e.preventDefault(); act("submit", {content:collect()});});
+        }
+      });
     } else if (state.phase === "main_brief" || state.phase === "timing_intro") {
       nodes = choicePhase(state.phase === "main_brief");
     } else if (state.phase === "main_post") {
@@ -549,6 +677,7 @@
       nodes = timedPhase();
     }
     workspace.replaceChildren(...nodes);
+    if (state.pilot && !state.pause) window.PilotPage.mounted(state, workspace);
     for (const [name, value] of Object.entries(state.page_draft || {})) {
       workspace.querySelectorAll("[name]").forEach((node) => {
         if (node.name !== name) return;
@@ -563,6 +692,9 @@
   }
 
   function updateTimer() {
+    const recovery = state?.recovery_ui;
+    if (state?.phase === "main_edit" && !state.pause && recovery?.available === false && recovery.available_at != null &&
+        Date.now() + serverDelta >= recovery.available_at * 1000 && Date.now() - lastRead > 1000) refresh();
     if (!timerNode || state?.pause || !state?.deadline) return;
     const seconds = Math.max(0, Math.ceil((state.deadline * 1000 - Date.now() - serverDelta) / 1000));
     timerNode.textContent = String(Math.floor(seconds / 60)).padStart(2, "0") + ":" + String(seconds % 60).padStart(2, "0");
@@ -583,19 +715,32 @@
         })], () => {});
   }
 
+  function liveGroupOptions(two) {
+    const choices = [["G0", "全程无建议"], ["G1", two?"先选起点后看图":"第 1 轮建议"], ["G2", two?"先看图后选起点":"第 2 轮建议"], ["random", "等比例分配"]];
+    return el("fieldset", {class:"live-groups"},
+      el("legend", {}, "选择本次测试组别"),
+      el("div", {class:"live-options"}, choices.map(([value, description]) =>
+        el("label", {}, el("input", {type:"radio", name:"test_group", value, required:true, checked:value===(localLive?"G2":"random")}),
+          el("strong", {}, value==="random" ? "随机" : value),
+          el("span", {}, value==="random" ? "等比例分配" : description)))),
+      p(!localLive ? "本机演练使用模拟图片，可指定分组或随机分配。" : two ?
+        "两个阶段各生成 1 张图。点击提交后会调用千问 3.0 标准版，按实际调用计费。" :
+        "每轮生成 1 张图片，三轮共 3 张，按实际调用计费。", "hint"));
+  }
+
   function landing(view) {
     const key = el("input", {name: "invite", required: true, maxlength: 96, autocomplete: "off", spellcheck: "false"});
     key.value = activeInvite;
-    if (view.reserved_code) key.type = "hidden";
+    if (view.reserved_code || (view.pilot && (activeInvite || localStageOne))) key.type = "hidden";
     const consent = el("input", {type: "checkbox", name: "consent", required: true});
     const adult = el("input", {type: "checkbox", name: "adult", required: true});
-    const form = el("form", {class: "stack"}, el("h2", {}, "开始前请确认"),
+    const form = el("form", {class: "stack"}, localPicker && liveGroupOptions(view.two_stage), el("h2", {}, "开始前请确认"),
       p(view.consent || "请使用研究人员发送的邀请链接。", "readable subtle"),
       view.adult_only && el("label", {class: "choice"}, adult, "我已满 18 周岁。"),
       el("label", {class: "choice"}, consent, "我已阅读知情说明，自愿参与这项研究。"),
       view.reserved_code ? el("div", {class: "panel stack-sm"},
-        p("对应参与编号 " + view.reserved_code, "mono"), key) : field("邀请口令", key),
-      row(el("button", {type: "submit", class: "button primary"}, "同意并领取参与者编号")));
+        p("对应参与编号 " + view.reserved_code, "mono"), key) : key.type==="hidden" ? key : field("邀请口令", key),
+      row(el("button", {type: "submit", class: "button primary"}, localLive ? "同意并开始真实生图测试" : "同意并领取参与者编号")));
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (busyLanding) return;
@@ -604,14 +749,20 @@
       submit.disabled = true;
       notice("");
       try {
-        if (key.value.trim() !== activeInvite) {
-          activeInvite = key.value.trim();
-          cached("invite", activeInvite);
-          joinNonce = cached("join") || identifier();
-          cached("join", joinNonce);
+        if (localSwitch) {
+          // Allocate only after the user has picked a group and confirmed consent.
+          const next = await api(endpoint + "repeat", {
+            previous_id: localSwitch.previous_id, target_revision: localSwitch.target_revision
+          });
+          useInvite(next.invite);
+          key.value = activeInvite;
+          localSwitch = null;
+        } else if (key.value.trim() !== activeInvite) {
+          useInvite(key.value.trim());
         }
-        const answer = await api(endpoint + "join", {invite: key.value.trim(), nonce: joinNonce,
-          consent: consent.checked, adult: adult.checked});
+        const data = {invite:key.value.trim(), nonce:joinNonce, consent:consent.checked, adult:adult.checked};
+        if (localPicker) data.test_group = form.elements.test_group.value;
+        const answer = await api(endpoint + (localPicker ? "local-test/join" : "join"), data);
         applyState(answer.view, true);
         if (answer.resume) saveCredentials(answer.resume);
       } catch (error) {
@@ -635,15 +786,20 @@
         notice(error.message, "error");
       } finally { busyLanding = false; }
     });
-    const side = card("brief", el("h2", {}, "你将完成两项创意任务"),
+    const side = card("brief", el("h2", {}, view.pilot ? "你的创作流程" : "你将完成两项创意任务"),
+      view.pilot ? el("ol", {}, (view.two_stage ? ["阅读任务，写下三条意图和第一份提示词", "完成两个阶段的创作，每阶段生成一张图", "查看最终作品，回顾创作体验"] : ["阅读任务，写下初始提示词", "连续创作三轮，每轮生成一张图", "回顾创作体验"]).map(x=>el("li",{},x))) :
       el("ol", {}, el("li", {}, "构思并编辑一份视觉方案。"), el("li", {}, "根据新简报写下两条构思和最终提案。")),
       p("请预留约 20 分钟，准备连续完成。已保存的内容可通过匿名编号和恢复码找回。", "subtle"),
       el("details", {class: "panel"}, el("summary", {}, "我已有编号，恢复进度"), resume),
       view.contact && p(view.contact, "hint readable"));
     workspace.replaceChildren(
       el("div", {class: "section-top"}, el("div", {class: "stack-sm"}, label(mode === "pilot" ? "研究预试" : "研究邀请"),
-        heading(view.title, "请根据页面提示，完成两项简短的视觉创意活动。"),
-        view.version_code && p("实验版本 " + (view.release_code || view.version_code), "mono subtle"))),
+        heading(view.title, localLive ? "本机实测 · 千问 3.0 标准版 · 真实生图" :
+          view.pilot ? (view.demo ? "本机演练 · 使用模拟图片" : "用文字创作一张商品主图。") : "请根据页面提示，完成两项简短的视觉创意活动。"),
+        view.version_code && p("实验版本 " + (view.release_code || view.version_code), "mono subtle"),
+        localSwitch && p(localSwitch.previous_id ?
+          "旧版测试 " + localSwitch.participant_code + " 的记录已保留。报名后将使用新编号。" :
+          "上次的旧版预约尚未使用。本次可直接报名当前版本。", "hint"))),
       el("div", {class: "two-columns"}, view.open ? card("intro", form) :
         card("", el("h2", {}, "当前未开放新报名"), p("已有参与者可使用恢复码继续。", "lede")), side));
   }
@@ -663,6 +819,9 @@
     if (!state.pause && !pauseDialog && !temporaryDialog?.getAttribute("aria-label")?.includes("恢复码")) control("pause");
   }, true);
   document.addEventListener("visibilitychange", () => {
+    if (state?.pilot && !state.pause && !terminal.has(state.phase)) {
+      stageRequest(document.hidden ? "background" : "foreground", {}, {keepalive:true}).catch(() => {});
+    }
     if (document.hidden) flush(true);
     else refresh();
   });
@@ -676,14 +835,31 @@
   setInterval(() => {
     updateTimer();
     if (state?.phase === "main_image" && state.image.status === "generating" && Date.now() - lastRead > 2200) refresh();
+    if (state?.phase === "generate" && !state.pause && ["queued","sending","poll","download"].includes(state.status) && Date.now() - lastRead > 950) refresh();
     if (Date.now() - lastRead > 12000) refresh();
   }, 250);
 
-  async function initialize() {
+  async function initialize(continuePrevious = false) {
     try {
-      const answer = await api(endpoint + "entry", {invite: activeInvite});
+      const answer = await api(endpoint + "entry", {invite: activeInvite,
+        from_tab: !hash.has("invite") && !!activeInvite, continue_previous: continuePrevious === true});
+      localStageOne = !!answer.local_stage_one && !previewMatch && mode === "pilot";
+      localLive = localStageOne && !!answer.local_live;
+      localPicker = localLive || (localStageOne && !!answer.local_picker && !!answer.landing?.two_stage);
+      if (localStageOne && answer.local_invite) useInvite(answer.local_invite);
+      localSwitch = localStageOne ? answer.local_switch || null : null;
       if (answer.view) applyState(answer.view, true);
-      else landing(answer.landing);
+      else if (localSwitch?.previous_id && !terminal.has(localSwitch.phase)) {
+        const latest = answer.landing;
+        workspace.replaceChildren(card("intro", label("本机预测试"),
+          heading("还有一次旧版测试尚未完成",
+            "编号 " + localSwitch.participant_code + " · 版本 " + localSwitch.old_version +
+            (localSwitch.paused ? " · 已暂停" : " · 进行中")),
+          p(latest.open ? "当前版本为 " + latest.release_code + "。开始新版会分配新编号，保留旧版进度。" :
+            "当前版本暂未开放报名，你可以继续旧版测试。", "subtle"),
+          row(button("继续旧版测试", () => initialize(true), "secondary"),
+            latest.open && button("开始新版测试（新编号）", () => landing(latest), "primary"))));
+      } else landing(answer.landing);
     } catch (error) {
       workspace.replaceChildren(card("", el("h2", {}, "暂时无法进入实验"), p(error.message),
         row(button("重新连接", initialize, "primary"))));

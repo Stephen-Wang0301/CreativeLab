@@ -9,9 +9,12 @@ import tempfile
 import zipfile
 
 from .config import GROUPS
-from .catalog import release_info
+from .flow import group_label, recovery_rules
 from .engine import PHASE_NAMES, StudyError, find
 from .storage import digest, dumps, timestamp
+from .pilot_protocol import is_pilot, two_stage
+from . import pilot_ratings
+from . import pilot_data
 
 
 QUALITY = '1 = 很低；4 = 中等；7 = 很高。原创性和实用性分别判断。'
@@ -107,7 +110,7 @@ class Research:
                 'mode': row['mode'], 'stage': version['stage'],
                 'participant_code': row['participant_code'], 'participant_no': row['participant_no'],
                 'version_code': version['version_code'], 'batch_id': version['batch_id'],
-                **release_info(version), 'paused': bool(state.get('pause')),
+                **self.store.release(self.store.db, row['revision']), 'paused': bool(state.get('pause')),
                 'recovery_count': state.get('recovery_count', 0),
                 'invitation_label': state.get('invitation_label'),
                 'phase_name': ('已暂停 · ' if state.get('pause') else '') + PHASE_NAMES[state['phase']], 'group': state['main'].get('group'),
@@ -117,32 +120,34 @@ class Research:
                 'missing': len(state['missing']), 'synced': row['serial'] == row['mirrored'],
                 'main_complete': state['main'].get('final_complete', False),
                 'timing_complete': state['timing'].get('final_complete', False),
-                'image_status': state['image']['status']}
+                'image_status': state['image']['status'],**(pilot_data.extra(state) if state.get('pilot') else {})}
 
     def overview(self, mode, revision):
         with self.store.lock:
             revision, rows = self.select(mode, revision)
             participants = [self.summary(row, json.loads(row['data'])) for row in rows]
+            pilot = revision is not None and is_pilot(self.store.revision(self.store.db,revision)['protocol'])
             groups = [
-                {'group': key, 'label': GROUPS[key]['label'],
+                {'group': key, 'label': key if pilot else group_label(self.store.revision(self.store.db, revision)['protocol'], key),
                  'assigned': sum(p['group'] == key for p in participants),
                  'text': sum(p['group'] == key and p['main_complete'] for p in participants),
                  'image': sum(p['group'] == key and p['image_status'] == 'selected' for p in participants),
                  'early': sum(p['group'] == key and p['timing_entry'] == 'early' for p in participants),
                  'late': sum(p['group'] == key and p['timing_entry'] == 'late' for p in participants),
                  'timing_final': sum(p['group'] == key and p['timing_complete'] for p in participants)}
-                for key in GROUPS
+                for key in (('G0','G1','G2') if pilot else GROUPS)
             ]
         batch = self.store.revision(self.store.db, revision) if revision is not None else None
         return {'revision': revision, 'batch': {k: batch[k] for k in
-                ('version_code', 'batch_id', 'stage', 'stage_name', 'data_directory')} | release_info(batch) if batch else None,
+                ('version_code', 'batch_id', 'stage', 'stage_name', 'data_directory')} | self.store.release(self.store.db, revision) if batch else None,
                 'participants': participants, 'groups': groups, 'archive_errors': dict(self.store.catalog_errors),
                 'enrolled': len(participants), 'assigned': sum(g['assigned'] for g in groups),
                 'completed': sum(p['phase'] == 'done' and p['timing_complete'] and p['main_complete'] for p in participants),
                 'withdrawn': sum(p['phase'] == 'withdrawn' for p in participants),
                 'phases': dict(collections.Counter(p['phase_name'] for p in participants)),
                 'images': dict(collections.Counter(p['image_status'] for p in participants)),
-                'unsynced': [p['id'] for p in participants if not p['synced']]}
+                'unsynced': [p['id'] for p in participants if not p['synced']],
+                **(pilot_data.overview(self.study,batch,participants) if pilot else {})}
 
     def participant(self, mode, pid):
         row = self.store.db.execute('SELECT * FROM participants WHERE mode=? AND id=?', (mode, pid)).fetchone()
@@ -199,6 +204,8 @@ class Research:
         if revision is None:
             return []
         protocol = self.store.revision(self.store.db, revision)['protocol']
+        if is_pilot(protocol):
+            raise StudyError('本轮仅采集与导出被试资料。',409)
         items = []
         for row in rows:
             item = self.item(row, protocol, task)
@@ -326,6 +333,12 @@ class Research:
                           timing_complete=bool(timing.get('final_complete')), draft_method=main.get('original_method'),
                           main_final_method=main.get('final_method'), ideas_method=timing.get('ideas_method'),
                           timing_final_method=timing.get('final_method'))
+            record['suggestion_exposed'] = bool(self.store.db.execute(
+                "SELECT 1 FROM events WHERE participant=? AND kind='suggestion_exposed' LIMIT 1", (row['id'],)).fetchone())
+            record['timing_path'] = timing.get('path', timing.get('entry'))
+            if main.get('group'):
+                profile = recovery_rules(self.store.revision(self.store.db, revision)['protocol'], main['group'])
+                record.update(recovery_path=profile['path'], recovery_button_position=profile['position'])
             for task in TASKS:
                 eligible = self.item(row, protocol, task) is not None
                 observed = scores[row['id'], task] if eligible else []
@@ -349,6 +362,14 @@ class Research:
         return records
 
     def analysis(self, mode, revision):
+        if revision and is_pilot(self.store.revision(self.store.db,revision)['protocol']):
+            with self.store.lock:
+                rows = self.select(mode, revision)[1]
+                if two_stage(self.store.revision(self.store.db, revision)['protocol']):
+                    result = pilot_data.report(rows, pilot_ratings.by_participant(self.store.db, revision))
+                    result['ratings'] = pilot_ratings.dashboard(self.study, revision)
+                    return result
+                return pilot_data.report(rows)
         with self.store.lock:
             records = self.score_records(mode, revision)
         coverage = [
@@ -380,7 +401,15 @@ class Research:
 
     def analysis_csv(self, mode, revision):
         with self.store.lock:
-            records = self.score_records(mode, revision)
+            if revision and is_pilot(self.store.revision(self.store.db,revision)['protocol']):
+                rows = self.select(mode, revision)[1]
+                records = [pilot_data.wide(json.loads(row['data']),row['participant_code']) for row in rows]
+                if two_stage(self.store.revision(self.store.db, revision)['protocol']):
+                    scores = pilot_ratings.by_participant(self.store.db, revision)
+                    for rec, row in zip(records, rows):
+                        rec.update(scores.get(row['id'], pilot_ratings.means([])))
+            else:
+                records = self.score_records(mode, revision)
         if not records:
             raise StudyError('所选方案版本尚无参与者。', 404)
         fields = list(dict.fromkeys(key for record in records for key in record))
@@ -398,10 +427,15 @@ class Research:
                 raise StudyError('所选方案版本尚无参与者。', 404)
             bundles = [(row, self.store.export(db, row)) for row in rows]
             protocol = self.store.revision(db, revision)
+            enrolled = {bundle['progress']['enrolled_release'] for _, bundle in bundles}
+            variants = {release: self.store.revision(db, revision, release) for release in enrolled}
         stream = file_archive()
         try:
             with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('protocol.json', dumps(protocol, pretty=True))
+                if two_stage(protocol['protocol']):
+                    for release, frozen in sorted(variants.items()):
+                        archive.writestr(f'protocols/{release}.json', dumps(frozen, pretty=True))
                 summary = []
                 ratings = []
                 for row, bundle in bundles:
@@ -422,9 +456,12 @@ class Research:
                             if file.is_file():
                                 archive.write(file, f'{folder}/images/{filename}',
                                               compress_type=zipfile.ZIP_STORED)
-                archive.writestr('participants.csv', csv_bytes(list(summary[0]), summary))
-                archive.writestr('ratings_long.csv', csv_bytes(['id', 'participant_code', 'version_code',
-                    'task', 'rater', 'at', 'score', 'notes'], ratings))
+                if is_pilot(protocol['protocol']):
+                    pilot_data.tables(archive,bundles,protocol,csv_bytes,variants)
+                else:
+                    archive.writestr('participants.csv', csv_bytes(list(summary[0]), summary))
+                    archive.writestr('ratings_long.csv', csv_bytes(['id', 'participant_code', 'version_code',
+                        'task', 'rater', 'at', 'score', 'notes'], ratings))
         except BaseException:
             stream.close()
             raise

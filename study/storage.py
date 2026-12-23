@@ -128,6 +128,7 @@ class Store:
     def migrate_catalog(self):
         """Add metadata without replacing IDs, frozen materials, sessions or answers."""
         with self.transaction() as db:
+            self.release_schema(db)
             for table, name, kind in (('revisions', 'version_no', 'INTEGER'),
                                       ('participants', 'participant_no', 'INTEGER'),
                                       ('participants', 'participant_code', 'TEXT')):
@@ -135,6 +136,11 @@ class Store:
                     db.execute(f'ALTER TABLE {table} ADD COLUMN {name} {kind}')
             db.execute('''CREATE TABLE IF NOT EXISTS participant_sequences (
                        revision INTEGER PRIMARY KEY REFERENCES revisions(id), last_no INTEGER NOT NULL)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS revision_features (
+                       revision INTEGER PRIMARY KEY REFERENCES revisions(id), feature_base INTEGER NOT NULL)''')
+            db.execute('INSERT OR IGNORE INTO revision_features SELECT id,1 FROM revisions')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS preserve_feature_base BEFORE UPDATE ON revision_features
+                       BEGIN SELECT RAISE(ABORT, 'Published feature base is immutable'); END''')
             for mode in ('pilot', 'formal'):
                 last = db.execute('SELECT coalesce(max(version_no),0) FROM revisions WHERE mode=?', (mode,)).fetchone()[0]
                 for row in list(db.execute('SELECT id FROM revisions WHERE mode=? AND version_no IS NULL ORDER BY id', (mode,))):
@@ -173,6 +179,18 @@ class Store:
                           BEGIN SELECT RAISE(ABORT, 'Participant batch identity is immutable'); END''')
             db.execute('''CREATE TRIGGER IF NOT EXISTS preserve_participant BEFORE DELETE ON participants
                           BEGIN SELECT RAISE(ABORT, 'Participant records must be retained'); END''')
+
+    @staticmethod
+    def release_schema(db):
+        """Optional, immutable local pilot amendments. Base revision rows never change."""
+        db.execute('''CREATE TABLE IF NOT EXISTS release_protocols (
+            revision INTEGER NOT NULL REFERENCES revisions(id),
+            feature INTEGER NOT NULL CHECK(feature > 1), protocol TEXT NOT NULL,
+            PRIMARY KEY (revision, feature))''')
+        for op in ('UPDATE', 'DELETE'):
+            db.execute(f'''CREATE TRIGGER IF NOT EXISTS freeze_release_protocol_{op}
+                          BEFORE {op} ON release_protocols
+                          BEGIN SELECT RAISE(ABORT, 'Released protocol is immutable'); END''')
 
     def allocate_participant(self, db, revision):
         record = self.revision(db, revision)
@@ -236,16 +254,21 @@ class Store:
             for row in self.db.execute('SELECT * FROM revisions ORDER BY id'):
                 key = str(row['id'])
                 try:
-                    revision = self.revision(self.db, row['id'])
+                    revision = self.base_revision(self.db, row['id'])
                     folder = self.root / revision['data_directory']
                     self.immutable_file(folder / 'protocol.json', revision)
                     self.immutable_file(folder / 'batch.json', {
                         key: revision[key] for key in ('id', 'mode', 'stage', 'stage_name', 'version_no',
                                                        'version_code', 'batch_id', 'created', 'data_directory')})
-                    release = release_info(revision)
+                    release = self.release(self.db, row['id'])
+                    effective = self.revision(self.db, row['id'])
+                    snapshot = '../protocol.json'
+                    if effective['protocol'] != revision['protocol']:
+                        snapshot = 'protocols/' + release['release_code'] + '.json'
+                        self.immutable_file(folder / 'releases' / snapshot, effective)
                     self.immutable_file(folder / 'releases' / (release['release_code'] + '.json'),
                                         {'revision': row['id'], **release,
-                                         'protocol_snapshot': '../protocol.json'})
+                                         'protocol_snapshot': snapshot})
                     self.catalog_errors.pop(key, None)
                 except (OSError, ValueError) as error:
                     self.catalog_errors[key] = str(error)
@@ -280,19 +303,40 @@ class Store:
                    (dumps(data), now, pid))
 
     @staticmethod
-    def revision(db, rev):
+    def base_revision(db, rev):
         row = db.execute('SELECT * FROM revisions WHERE id=?', (rev,)).fetchone()
         return {'id': rev, 'mode': row['mode'], 'created': timestamp(row['created']),
                 'protocol': json.loads(row['protocol']), 'image_provider': row['image_provider'],
                 **version_info(row['mode'], row['version_no'])}
 
+    @staticmethod
+    def revision(db, rev, enrolled_release=None):
+        """Use the enrolled material for an attempt; the current release for new entries."""
+        record = Store.base_revision(db, rev)
+        if record['protocol'].get('schema') != 'creative-2s-v1':
+            return record
+        if enrolled_release is None:
+            feature = Store.release(db, rev)['feature_version']
+        else:
+            feature = int(enrolled_release.rsplit('.', 1)[-1])
+        amendment = db.execute('''SELECT protocol FROM release_protocols
+            WHERE revision=? AND feature<=? ORDER BY feature DESC LIMIT 1''', (rev, feature)).fetchone()
+        if amendment:
+            record['protocol'] = json.loads(amendment['protocol'])
+        return record
+
+    @staticmethod
+    def release(db, rev):
+        row = db.execute('SELECT feature_base FROM revision_features WHERE revision=?', (rev,)).fetchone()
+        return release_info(Store.base_revision(db, rev), row['feature_base'] if row else 1)
+
     def participant_path(self, row):
-        revision = self.revision(self.db, row['revision'])
+        revision = self.base_revision(self.db, row['revision'])
         return self.root / revision['data_directory'] / 'participants' / row['participant_code']
 
     def export(self, db, row):
         state = json.loads(row['data'])
-        revision = self.revision(db, row['revision'])
+        revision = self.revision(db, row['revision'], state.get('enrolled_release', '0.0.0'))
         events = [
             {'id': item['id'], 'at': timestamp(item['time']), 'phase': item['phase'],
              'type': item['kind'], 'details': json.loads(item['details'])}
@@ -311,7 +355,11 @@ class Store:
         ]
         protocol = revision['protocol']
         main = next(x for x in protocol['main_briefs'] if x['id'] == state['main']['brief'])
-        timing = next((x for x in protocol['timing_briefs'] if x['id'] == state['timing'].get('brief')), None)
+        timing = next((x for x in protocol.get('timing_briefs',[]) if x['id'] == state['timing'].get('brief')), None)
+        extra = {}
+        if state.get('pilot'):
+            from .pilot_jobs import Jobs
+            extra['generation'] = Jobs.entries(db,row['id'])
         return {
             'identity': {'id': row['id'], 'revision': row['revision'], 'participant_code': row['participant_code'],
                          'participant_no': row['participant_no'], 'mode': row['mode'],
@@ -337,7 +385,7 @@ class Store:
                             'version_code': revision['version_code'], 'batch_id': revision['batch_id'],
                             'main': state['main'], 'timing': state['timing'],
                             'main_material': main, 'timing_material': timing},
-            'events': events, 'versions': versions, 'ratings': ratings,
+            'events': events, 'versions': versions, 'ratings': ratings, **extra,
         }
 
     def sync(self, pid):
@@ -349,6 +397,8 @@ class Store:
                 bundle = self.export(self.db, row)
                 folder = self.participant_path(row)
                 self.immutable_file(folder / 'identity.json', bundle['identity'])
+                if 'generation' in bundle:
+                    atomic_write(folder / 'generation.json',dumps(bundle['generation'],pretty=True))
                 for name in ('responses', 'assignments', 'ratings'):
                     atomic_write(folder / (name + '.json'), dumps(bundle[name], pretty=True) + '\n')
                 for name in ('events', 'versions'):
@@ -367,3 +417,11 @@ class Store:
             pids = [row['id'] for row in self.db.execute('SELECT id FROM participants WHERE serial<>mirrored')]
         for pid in pids:
             self.sync(pid)
+
+
+class LiveTestStore(Store):
+    """Dedicated computer-only paid test database. Keep L- IDs outside study and Q- data."""
+
+    def allocate_participant(self, db, revision):
+        number, code = super().allocate_participant(db, revision)
+        return number, 'L-' + code

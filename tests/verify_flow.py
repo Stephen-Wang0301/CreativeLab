@@ -134,7 +134,7 @@ class Verify(unittest.TestCase):
         self.assertEqual(self.auth_admin().get('/research/api/health').status_code, 200)
 
     def test_public_admin_requires_https_and_expiring_login(self):
-        origin = 'https://creative-study.wmt.cc.cd'
+        origin = 'https://study.example.org'
         public, _ = create_apps(self.study, {
             'local_url': 'http://127.0.0.1:8765', 'admin_url': origin + '/research/',
         })

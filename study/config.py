@@ -2,6 +2,8 @@ import copy
 import json
 import re
 from pathlib import Path
+from .flow import validate_flow
+from .pilot_protocol import is_pilot, validate_pilot
 
 MATERIAL = Path(__file__).parent / 'materials' / 'default.json'
 STUDY_ID = re.compile(r'^[a-z][a-z0-9-]{0,39}$')
@@ -27,6 +29,8 @@ def defaults():
 
 def validate(raw, *, allow_incomplete=False):
     """Normalize a protocol and enforce publication requirements unless editing a draft."""
+    if is_pilot(raw):
+        return validate_pilot(raw,allow_incomplete)
     if not isinstance(raw, dict):
         raise ValueError('方案须为对象。')
 
@@ -91,12 +95,18 @@ def validate(raw, *, allow_incomplete=False):
         'durations_seconds': {},
         'main_briefs': [],
         'timing_briefs': [],
+        'flow': validate_flow(raw.get('flow'), allow_incomplete),
     }
     settings = raw.get('durations_seconds')
     if not isinstance(settings, dict):
         raise ValueError('请填写各阶段时长。')
     for stage, label in DURATION_FIELDS.items():
         result['durations_seconds'][stage] = integer(settings, stage, 1, 3600, label)
+    if not allow_incomplete:
+        for profile in result['flow']['recovery'].values():
+            if (profile['show_when'] == 'after_delay' and result['flow']['steps']['main_edit']['end'] != 'submit'
+                    and profile['delay_seconds'] >= result['durations_seconds']['main_edit']):
+                raise ValueError('恢复按钮延迟须短于编辑阶段时长，否则按钮无法在结束前出现。')
     for entry in array(raw, 'main_briefs', 1, 8, '主实验简报'):
         data = brief(entry)
         data['intentions'] = []

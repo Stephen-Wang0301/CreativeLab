@@ -10,6 +10,7 @@
   const modes = {pilot: "预试", formal: "正式"};
   const pages = {overview: "运行概览", protocol: "方案与招募", people: "参与者数据", analysis: "盲评与分析"};
   const imageNames = {
+    queued:"排队中", sending:"提交中", poll:"生成中", download:"保存中", held:"等待恢复", uncertain:"待核对", done:"已保存", review:"内容审核",held_failure:"重试用尽",withdrawn:"已退出",
     pending: "尚未进入", not_configured: "插件未接入", no_complete_text: "文字未完成",
     provider_unavailable: "插件不可用", ready: "待生成", generating: "生成中", available: "待选图",
     failed: "生成失败", selected: "已选图", skipped_by_participant: "主动跳过",
@@ -20,6 +21,7 @@
   };
   let mode = "pilot";
   let page = "overview";
+  let protocolSection = "overview";
   let revision = "";
   let health = null;
   let settings = null;
@@ -94,6 +96,9 @@
 
   function useDashboard(payload) {
     health = payload.health;
+    if (health.network.api_lab && page==="overview") {
+      page="protocol";protocolSection="trials";setTimeout(()=>load(),0);
+    }
     settings = payload.settings;
     revision = String(payload.revision || "");
     overview = payload.overview || null;
@@ -106,7 +111,9 @@
 
   async function load(change) {
     if (busy || draftPending) return;
-    if (change) change();
+    if (editingInput && ["creative-3r-v1","creative-2s-v1"].includes(config?.schema) && !confirm("离开会丢弃尚未保存的编辑，继续离开？")) return;
+    editingInput=false;
+    if (change) { selectedPerson=null; change(); }
     const generation = ++loadGeneration;
     const requestMode = mode, requestPage = page, requestRevision = revision;
     const key = requestMode + ":" + requestRevision + ":" + requestPage;
@@ -285,6 +292,7 @@
   function overviewPage() {
     const info = overview;
     if (!info) return card(empty("正在读取运行状态。"));
+    if (info.pilot) return PilotAdmin.overview(info,inviteCard(),url,imgState,()=>load());
     const metrics = el("div", {class: "metric-grid"},
       [[info.enrolled, "已报名"], [info.assigned, "完成主实验分组"], [info.completed, "两项文字任务均完成"], [info.withdrawn, "退出"]]
         .map(([value, label]) => el("section", {class: "card metric"},
@@ -457,6 +465,7 @@
         const value = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
         if (busy || !upload.isConnected) return;
         config = value?.protocol || value;
+        if (["creative-3r-v1","creative-2s-v1"].includes(config?.schema)) protocolSection="review";
         await saveDraft("用导入的 JSON 替换当前草稿", () => { config = previous; }, true);
       } catch (error) { notice(error.message, "error"); }
     });
@@ -475,7 +484,12 @@
         change({op: "rotate_invite"}, "已更换邀请口令。");
       }
     };
+    if (["creative-3r-v1","creative-2s-v1"].includes(config.schema)) return PilotAdmin.protocol({settings,config,url,toggle,rotate,download,upload,save,
+      section:protocolSection, setSection:key=>{protocolSection=key;render();}, dirty:value=>{editingInput=value;},
+      persist:()=>change({op:"save_draft",protocol:config,editor_version:settings.editor_version},"已保存草稿，当前发布版本保持不变。")});
     return el("div", {class: "stack"},
+      mode==="pilot" && settings.pilot_template && card(title("两阶段文生图 · 预测试阶段一","可先查看新方案。保存时才会替换当前草稿，已有发布版本和参与记录保留。"),
+        row(button("载入阶段一咖啡方案",()=>{config=structuredClone(settings.pilot_template);protocolSection="overview";editingInput=true;render();},"primary"))),
       card(el("div", {class: "card-heading"}, title("招募设置", settings.active ?
         "当前发布版本 " + releaseCode(settings.active) : "正式招募须先发布版本 " + settings.next_version + "。"),
       capsule(settings.recruiting ? "招募开放" : "招募暂停", settings.recruiting ? "" : "warn")),
@@ -483,7 +497,14 @@
       p(settings.image_provider ? "本次运行的图像插件：" + settings.image_provider : "当前未接入图像插件，文字任务可完整运行。", "hint"),
       row(button(settings.recruiting ? "暂停新报名" : "开放新报名", toggle, "primary", {disabled: !settings.active}),
         button("更换通用邀请口令", rotate))),
-      card(title("实验信息", health.network.admin_url ? "改完一项后，离开输入框即可确认保存到服务器草稿；不会立即发布。" :
+      el("nav", {class: "protocol-tabs button-row", "aria-label": "方案设计区域"},
+        [["overview", "流程总览"], ["preview", "定向预览"], ["edit", "流程编辑"], ["materials", "材料设置"], ["review", "检查与发布"]].map(([id, name]) =>
+          button(name, () => { if (busy || draftPending || editingInput) return; protocolSection = id; render(); },
+            protocolSection === id ? "primary" : "secondary", {"aria-pressed": String(protocolSection === id)}))),
+      ["overview", "preview", "edit"].includes(protocolSection) && window.FlowDesigner.create({mode, section: protocolSection, config, settings,
+        save: (caption, revert) => saveDraft(caption, revert, true), canPreview: () => !busy && !draftPending && !editingInput,
+        setDirty: (dirty) => { editingInput = dirty; }}),
+      protocolSection === "materials" && card(title("实验信息", health.network.admin_url ? "改完一项后，离开输入框即可确认保存到服务器草稿；不会立即发布。" :
         "改完一项后，离开输入框即可确认保存到电脑预览服务的草稿；不会立即发布。"),
         el("div", {class: "equal-columns"}, editable(config, "title", "实验名称", 100),
           editable(config, "cap", "本版本招募上限", 5000, "number"),
@@ -492,14 +513,16 @@
         el("label", {class: "choice"}, adults, "报名时确认年满 18 周岁"),
         el("div", {class: "group-layout"}, Object.entries(stageDurations).map(([key, name]) =>
           editable(config.durations_seconds, key, name + "（秒）", 3600, "number")))),
-      materialSection("main_briefs", "主实验简报与工作稿", "每份简报有两项优先意图及两份对应的 AI 工作稿。"),
-      materialSection("timing_briefs", "时机实验简报与建议", "每份简报有两条固定建议，各有独立的特征编码清单。"),
-      card(title("发布版本 " + settings.next_version, settings.recruiting ?
+      protocolSection === "materials" && materialSection("main_briefs", "主实验简报与工作稿", "每份简报有两项优先意图及两份对应的 AI 工作稿。"),
+      protocolSection === "materials" && materialSection("timing_briefs", "时机实验简报与建议", "每份简报有两条固定建议，各有独立的特征编码清单。"),
+      protocolSection === "review" && window.FlowDesigner.review({mode, config, settings}),
+      protocolSection === "review" && card(title("发布版本 " + settings.next_version, settings.recruiting ?
         "草稿可随时保存。暂停新报名后，可发布下一版本；旧数据保留在原版本。" :
         "发布后，新报名者使用新版本。已有参与者继续原版本。草稿保存不会递增版本号。"),
         mode === "formal" && el("label", {class: "choice"}, confirmed, "我已核对正式材料、知情说明和联系方式。"),
-        row(button("发布为 " + settings.next_version, save, "primary", {disabled: settings.recruiting}), button("下载当前方案 JSON", download)),
-        field("载入方案 JSON（可选）", upload)));
+        row(button("发布为 " + settings.next_version, save, "primary", {disabled: settings.recruiting || !settings.flow_editor.valid}), button("下载当前方案 JSON", download)),
+        field("载入方案 JSON（可选）", upload)),
+      protocolSection === "materials" && card(title("方案文件"), row(button("下载当前方案 JSON", download)), field("载入方案 JSON（可选）", upload)));
   }
 
   function versionDetails(bundle) {
@@ -537,6 +560,7 @@
       info.restart_to && p("从头开始已封存，下一份参与编号：" + info.restart_to, "mono hint"),
       !bundle.recovery?.allowed && p(bundle.recovery?.reason || "", "hint"),
       info.recovery_count > 0 && p("人工恢复 " + info.recovery_count + " 次；原始中断记录和恢复日志均保留。", "notice warn inset"),
+      s.pilot ? PilotAdmin.person(bundle,currentUrl) : el("div", {},
       el("div", {class: "group-layout"},
         el("div", {class: "panel stack-sm"}, el("h3", {}, "主实验"),
           p("简报 " + main.brief + "　组别 " + (main.group ? "G" + main.group : "—"), "mono"),
@@ -553,11 +577,11 @@
         p(main.post.reason, "readable subtle")),
       s.image.selected && el("div", {class: "image-grid"}, el("img", {src: currentUrl + "/image/" + s.image.selected, alt: "选定成品"})),
       info.missing.length > 0 && p("有 " + info.missing.length + " 个阶段记录了缺失或未完成。", "notice warn inset"),
-      versionDetails(bundle),
+      null),versionDetails(bundle),
       el("details", {class: "panel"}, el("summary", {}, "事件日志 · " + bundle.events.length),
         el("div", {class: "scroll-panel"}, table(["时间", "阶段", "事件", "详情"], [...bundle.events].reverse().map((event) =>
           [localTime(event.at), event.phase, event.type, JSON.stringify(event.details)])))),
-      el("details", {class: "panel"}, el("summary", {}, "评分记录 · " + bundle.ratings.length),
+      !s.pilot && el("details", {class: "panel"}, el("summary", {}, "评分记录 · " + bundle.ratings.length),
         el("div", {class: "scroll-panel"}, table(["任务", "评审编号", "评分", "备注"], bundle.ratings.map((r) =>
           [r.task, r.rater, JSON.stringify(r.score), r.notes || "—"])))));
   }
@@ -580,9 +604,9 @@
         if (recover) recoverPerson(bundle);
         setTimeout(() => document.getElementById("person-detail")?.scrollIntoView({block: "start"}), 0);
       });
-      list.replaceChildren(slice.length ? table(["匿名编号", "阶段", "主实验", "建议时机", "图像", "目录", "任务恢复", "最近保存"], slice.map((person) => [
+      list.replaceChildren(slice.length ? table(overview.pilot ? ["匿名编号","环节","分组","图片 / 后测","生成状态","目录","恢复","最近保存"] : ["匿名编号", "阶段", "主实验", "建议时机", "图像", "目录", "任务恢复", "最近保存"], slice.map((person) => [
         button(person.participant_code || person.id, () => open(person.id), "secondary", {class: "button mono"}), person.phase_name,
-        person.group ? "G" + person.group : "—", entryName(person.timing_entry), imgState(person.image_status),
+        overview.pilot ? person.group || "待分组" : person.group ? "G" + person.group : "—", overview.pilot ? person.images+" / "+person.post_count : entryName(person.timing_entry), imgState(person.image_status),
         person.synced ? capsule("已同步") : capsule("待同步", "warn"),
         button("恢复", () => open(person.id, true), "secondary", {disabled: person.paused || ["done", "withdrawn", "restarted"].includes(person.phase)}), localTime(person.updated),
       ])) : empty("当前筛选条件下没有参与者。"),
@@ -591,7 +615,7 @@
         button("下一页", () => { listPosition++; renderList(); }, "secondary", {disabled: listPosition >= pages - 1})));
     };
     const phases = new Map(people.map((item) => [item.phase, item.phase_name]));
-    const group = select([["", "全部组别"], ["unassigned", "待分组"], ...[1, 2, 3, 4].map((n) => [String(n), "G" + n])],
+    const group = select([["", "全部组别"], ["unassigned", "待分组"], ...(overview.pilot ? ["G0","G1","G2"].map(g=>[g,g]) : [1,2,3,4].map(n=>[String(n),"G"+n]))],
       filter.group, (value) => { filter.group = value; listPosition = 0; renderList(); });
     const phase = select([["", "全部阶段"], ...phases], filter.phase,
       (value) => { filter.phase = value; listPosition = 0; renderList(); });
@@ -605,6 +629,7 @@
   }
 
   function analysisPage() {
+    if (analysis?.pilot) return PilotAdmin.report(analysis,url,health.network.local_url,()=>load());
     const report = analysis;
     if (!report) return card(empty("正在读取评分数据。"));
     const templates = table(["评分任务", "可评分作品", "已汇总", "盲评文件"], report.coverage.map((item) => [
@@ -644,6 +669,7 @@
   }
 
   function render() {
+    if (settings) pages.analysis=overview?.pilot || analysis?.pilot || (page==="protocol" && ["creative-3r-v1","creative-2s-v1"].includes(config?.schema)) ? "整理与下载" : "盲评与分析";
     workspace.setAttribute("aria-busy", loading ? "true" : "false");
     nav.replaceChildren(...Object.entries(pages).map(([key, name]) => el("button", {
       type: "button", class: "nav-button" + (key === page ? " active" : ""), "aria-current": key === page ? "page" : undefined,
@@ -671,6 +697,11 @@
       row(field("实验阶段", scope), page !== "protocol" && field("采集版本", version)));
     if (!settings || !health) {
       workspace.replaceChildren(card(p("正在读取" + pages[page] + "…", "hint")));
+      return;
+    }
+    if (health.network.api_lab) {
+      nav.replaceChildren(); toolbar.replaceChildren(el("h1",{},"独立接口联调"));
+      workspace.replaceChildren(settings.generation_status ? PilotAdmin.trials({settings,config,url}) : card(p("正在读取联调配置…")));
       return;
     }
     const content = {overview: overviewPage, protocol: protocolPage, people: peoplePage, analysis: analysisPage};

@@ -36,12 +36,32 @@ class VersionTests(unittest.TestCase):
         for name in ('run.py', 'study/web/research.js', '.github/README.md', 'deployment/manage.py'):
             self.assertTrue(allowed(name))
 
+    def test_standalone_html_survives_deploy_and_rollback(self):
+        page = self.root / 'study/web/extra.html'
+        page.parent.mkdir(exist_ok=True)
+        page.write_bytes(b'not part of the study')
+        self.assertFalse(allowed('study/web/extra.html'))
+        self.assertTrue(all(allowed(f'study/web/{p}.html') for p in ('participant', 'research')))
+        incoming = {**self.old, 'study/web/participant.html': b'new'}
+        release.replace_source(self.root, release.source(self.root), incoming)
+        release.replace_source(self.root, release.source(self.root), self.old)
+        self.assertEqual(page.read_bytes(), b'not part of the study')
+
+    def test_only_the_masked_illustration_is_allowed(self):
+        name = 'study/web/placement1221.png'
+        content = (Path(__file__).resolve().parents[1] / name).read_bytes()
+        self.assertEqual(check_contents([(name, content)]), [])
+        self.assertEqual(dict(manage.working())[name], content)
+        self.assertTrue(check_contents([(name, content + b'changed')]))
+        self.assertFalse(allowed('study/web/participant.png'))
+
     def test_credential_checks_report_names_without_values(self):
         secret = b'fictional-key-for-unit-test'
         result = check_contents([('run.py', b'x=' + secret)], {secret})
         self.assertEqual(result[0][0], 'run.py')
         self.assertNotIn(secret.decode(), str(result))
-        for value in (b'ghp' + b'_' + b'x' * 36, b'#' + b'invite=' + b'x' * 16):
+        for value in (b'ghp' + b'_' + b'x' * 36, b'#' + b'invite=' + b'x' * 16,
+                      b'sk-' + b'ws-' + b'Test._' * 5):
             self.assertTrue(check_contents([('run.py', value)]))
 
     def test_actual_git_ignore_excludes_private_files(self):
@@ -143,6 +163,19 @@ class VersionTests(unittest.TestCase):
             preflight.assert_not_called()
             service.assert_not_called()
         release.check_data_compatibility(self.root, {'study/participation.py': b'', 'study/engine.py': b"TERMINAL={'restarted'}"})
+
+    def test_old_engine_cannot_silently_ignore_published_flow_rules(self):
+        import sqlite3
+        from contextlib import closing
+        path = self.root / 'data/_system/study.sqlite3'; path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute('CREATE TABLE revisions(protocol TEXT)')
+            db.execute('INSERT INTO revisions VALUES (?)', ('{"flow":{"schema":1}}',)); db.commit()
+        target = {**self.old, 'study/participation.py': b'', 'study/engine.py': b"TERMINAL={'restarted'}"}
+        with patch.object(release, 'preflight') as preflight, patch.object(release, 'service') as service:
+            with self.assertRaisesRegex(RuntimeError, 'cannot execute published flow'):
+                release.apply(self.root, 'creative-study', target, {}, release.fingerprints(self.old))
+            preflight.assert_not_called(); service.assert_not_called()
 
 
 if __name__ == '__main__':

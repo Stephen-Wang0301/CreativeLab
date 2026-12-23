@@ -1,0 +1,24 @@
+#x2-survey {
+  font-family: "Times New Roman", SimSun, "宋体", serif;
+  font-size: 16px;
+  max-width: 1240px;
+  padding-top: clamp(1rem, 3vw, 2.3rem);
+}
+#x2-survey h1 { font-size: 1.65rem; letter-spacing: 0; }
+#x2-survey .card { padding: clamp(1rem, 2.3vw, 1.65rem); }
+#x2-survey .hint, #x2-survey .pill { font-size: .93rem; }
+#x2-survey fieldset { padding-bottom: .8rem; }
+#x2-survey .pr-scale label span { padding: .52rem 0; font-size: 1.07rem; }
+.x2-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.14fr);
+  gap: 1.2rem;
+  align-items: start;
+}
+.x2-work { position: sticky; top: 1rem; }
+.x2-work strong { font-size: 1.35rem; color: var(--primary); }
+@media (max-width: 820px) {
+  .x2-layout { grid-template-columns: minmax(0, 1fr); gap: .85rem; }
+  .x2-work { position: static; }
+  #x2-survey .pr-scale { gap: .15rem; }
+}

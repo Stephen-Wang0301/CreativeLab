@@ -2,11 +2,11 @@
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 
 from .errors import StudyError
-from .catalog import release_info
 from .storage import timestamp
 
 PERSONAL_TOKEN = re.compile(r'^I([0-9a-f]{24})_([0-9a-f]{64})$')
@@ -37,7 +37,7 @@ class Invitations:
                   'version_code': version['version_code'], 'revision': row['revision'],
                   'created': timestamp(row['created']), 'used': bool(row['participant']),
                   'participant': row['participant'], 'disabled': bool(row['disabled'])}
-        result.update(release_info(version))
+        result.update(self.store.release(db, row['revision']))
         if include_token:
             result['token'] = self.token(row)
         return result
@@ -67,6 +67,92 @@ class Invitations:
             VALUES (?,?,?,?,?,?,?,?,0)''',
             (ident, mode, revision, number, code, label, self.study.clock(), participant))
         return self.describe(db, db.execute('SELECT * FROM invitations WHERE id=?', (ident,)).fetchone())
+
+    def _local_source(self, db, token, invite):
+        """Resolve an existing local attempt or its unused repeat without claiming it."""
+        personal = self.resolve(db, 'pilot', invite)
+        if personal:
+            pid = personal['participant']
+            if not pid:
+                # Only auto-forward reservations issued by the local repeat button.
+                # Ordinary personal invitations keep their original scope.
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='demo_repeats'").fetchone():
+                    return None, None
+                repeat = db.execute('SELECT previous FROM demo_repeats WHERE invitation=?',
+                                    (personal['id'],)).fetchone()
+                if not repeat:
+                    return None, None
+                pid = repeat['previous']
+            row = db.execute("SELECT * FROM participants WHERE mode='pilot' AND id=?", (pid,)).fetchone()
+        elif token:
+            row = self.study.authenticate(db, 'pilot', token)
+        else:
+            return None, None
+        if not row or not json.loads(row['data']).get('pilot'):
+            return None, None
+        if not ((self.study.jobs.demo and row['participant_code'].startswith('Q-')) or
+                (self.study.local_live and row['participant_code'].startswith('L-'))):
+            return None, None
+        return row, personal if personal and not personal['participant'] else None
+
+    def local_upgrade(self, token, invite):
+        """Read-only decision for the bare local pilot URL. Never advance the old attempt."""
+        from .pilot_protocol import is_pilot
+
+        with self.store.lock:
+            db = self.store.db
+            current = self.study.mode_status(db, 'pilot')['revision']
+            if not current or not is_pilot(self.store.revision(db, current)['protocol']):
+                return None
+            row, pending = self._local_source(db, token, invite)
+            if not row or (pending or row)['revision'] == current:
+                return None
+            switch = dict(target_revision=current, previous_id=None)
+            if not pending:
+                state = json.loads(row['data'])
+                switch.update(previous_id=row['id'], participant_code=row['participant_code'],
+                              old_version=self.store.revision(db, row['revision'])['version_code'],
+                              phase=state['phase'], paused=bool(state.get('pause')))
+            return dict(landing=self.study.landing('pilot'), local_switch=switch)
+
+    def reserve_demo_repeat(self, token, previous_id, *, target_revision=None, invite=''):
+        """Reserve a new local invitation, keeping the previous attempt and drafts intact."""
+        from .pilot_protocol import is_pilot
+
+        with self.store.transaction() as db:
+            current = self.study.mode_status(db, 'pilot')
+            revision = current['revision']
+            row, unused = self._local_source(db, token, invite)
+            if not row or previous_id != (None if unused else row['id']):
+                raise StudyError('本机测试记录已变化，请刷新页面。', 409)
+            if target_revision is None:
+                if unused or json.loads(row['data'])['phase'] not in ('done', 'withdrawn'):
+                    raise StudyError('请先完成本次测试。进行中可使用暂停菜单。', 409)
+            elif (type(target_revision) is not int or target_revision != revision
+                  or (unused or row)['revision'] == revision):
+                raise StudyError('版本已变化，请刷新后重新确认。', 409)
+            previous_id = row['id']
+            if not current['recruiting'] or not revision:
+                raise StudyError('当前已暂停报名，请先在本机研究后台开放新报名。', 409)
+            protocol = self.store.revision(db, revision)['protocol']
+            if not is_pilot(protocol):
+                raise StudyError('当前发布的方案不是阶段一演练。', 409)
+            count = db.execute('SELECT count(*) FROM participants WHERE revision=?', (revision,)).fetchone()[0]
+            if count >= protocol['cap']:
+                raise StudyError('本机演练名额已满，请在研究后台调整方案。', 409)
+            # One outstanding reservation per source attempt. A failed response or a second
+            # tab must not consume another anonymous number. This table is local-demo only.
+            db.execute('''CREATE TABLE IF NOT EXISTS demo_repeats (
+                previous TEXT NOT NULL REFERENCES participants(id),
+                invitation TEXT PRIMARY KEY REFERENCES invitations(id))''')
+            pending = db.execute('''SELECT i.* FROM invitations i JOIN demo_repeats r ON r.invitation=i.id
+                WHERE r.previous=? AND i.revision=? AND i.participant IS NULL AND i.disabled=0''',
+                (previous_id, revision)).fetchone()
+            if pending:
+                return self.token(pending)
+            invitation = self.create('pilot', revision=revision, db=db)
+            db.execute('INSERT INTO demo_repeats VALUES (?,?)', (previous_id, invitation['id']))
+            return invitation['token']
 
     def list(self, mode, revision, offset=0):
         with self.store.lock:

@@ -8,16 +8,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import GROUPS, create_initial, validate
-from .catalog import version_info, release_info
+from .catalog import version_info, release_info, FEATURE_VERSION
+from .flow import flow_for, phase_rules, recovery_rules, recovery_availability, timing_order, timing_semantic, describe, differences, editor_schema
 from .access import Invitations
 from .errors import StudyError
+from . import pilot, pilot_protocol
+from .pilot_jobs import Jobs
 from .recovery import Recovery
 from .participation import Participation
 from .images import ImageRequest, validate_candidates
-from .storage import atomic_write, digest, dumps, timestamp
+from .storage import LiveTestStore, atomic_write, digest, dumps, timestamp
 
 
 PHASE_NAMES = {
+    **pilot.NAMES,
     'main_brief': '任务一 · 阅读简报', 'main_draft': '任务一 · 独立构思',
     'main_edit': '任务一 · 编辑定稿', 'main_image': '任务一 · 图像制作',
     'main_post': '任务一 · 回顾意图', 'timing_intro': '任务二 · 阅读简报',
@@ -31,7 +35,7 @@ TERMINAL = {'done', 'withdrawn', 'incomplete', 'restarted'}
 MODES = {'pilot': '预试', 'formal': '正式'}
 TOKEN_FORMAT = re.compile(r'^[A-Za-z0-9_-]{16,96}$')
 PID_FORMAT = re.compile(r'^P-[A-F0-9]{16}$')
-PARTICIPANT_CODE_FORMAT = re.compile(r'^(?:Q-)?S[01]-V[0-9]{4,}-P[0-9]{6,}$')
+PARTICIPANT_CODE_FORMAT = re.compile(r'^(?:[QL]-)?S[01]-V[0-9]{4,}-P[0-9]{6,}$')
 
 
 def read_text(body, key, maximum):
@@ -70,6 +74,10 @@ def find(items, key):
 class Study:
     def __init__(self, store, quick=False, image_name='', provider=None, clock=time.time):
         self.store = store
+        self.local_picker = False
+        self.local_live = isinstance(store, LiveTestStore)
+        if self.local_live and (quick or provider or hasattr(self, 'preview_meta') or store.root.name == 'quick-demo'):
+            raise ValueError('本机真实生图与演练、预览数据须分开。')
         self.clock = clock
         self.image_name = image_name
         self.provider = provider
@@ -90,38 +98,83 @@ class Study:
                     revision = self.add_revision(db, mode, create_initial(quick), clock())
                 db.execute('INSERT INTO modes VALUES (?,?,?,?)',
                            (mode, revision, int(mode == 'pilot'), secrets.token_urlsafe(14)))
+        self.jobs = Jobs(self, quick or hasattr(self,'preview_meta') or store.root.name == 'quick-demo')
         self.recover_image_jobs()
         self.store.sync_catalog()
 
     def add_revision(self, db, mode, config, now):
         number = db.execute('SELECT coalesce(max(version_no),0)+1 FROM revisions WHERE mode=?', (mode,)).fetchone()[0]
-        return db.execute('INSERT INTO revisions(mode,created,protocol,image_provider,version_no) VALUES (?,?,?,?,?)',
+        ident = db.execute('INSERT INTO revisions(mode,created,protocol,image_provider,version_no) VALUES (?,?,?,?,?)',
                           (mode, now, dumps(config), self.image_name, number)).lastrowid
+        db.execute('INSERT INTO revision_features VALUES (?,?)', (ident, 1 if mode == 'pilot' and number == 1 else FEATURE_VERSION))
+        return ident
 
     def mode_status(self, db, mode):
         if mode not in MODES:
             raise StudyError('实验模式无效。', 404)
         return db.execute('SELECT * FROM modes WHERE id=?', (mode,)).fetchone()
 
-    def settings(self, mode):
+    def settings(self, mode, include_editor=True):
         with self.store.lock:
             db = self.store.db
             record = self.mode_status(db, mode)
             saved_draft = db.execute('SELECT token, protocol FROM protocol_drafts WHERE mode=?', (mode,)).fetchone()
             revisions = [
                 {'id': item['id'], 'at': timestamp(item['created']), **version_info(mode, item['version_no']),
-                 'label': json.loads(item['protocol'])['label'], 'image_provider': item['image_provider']}
+                 'label': json.loads(item['protocol'])['label'], 'image_provider': item['image_provider'],
+                 'pilot':pilot_protocol.is_pilot(json.loads(item['protocol'])),
+                 'two_stage':pilot_protocol.two_stage(json.loads(item['protocol']))}
                 for item in db.execute('SELECT * FROM revisions WHERE mode=? ORDER BY id DESC', (mode,))
             ]
             active = self.store.revision(db, record['revision']) if record['revision'] else None
             for item in revisions + ([active] if active else []):
-                item.update(release_info(item))
-            return {'mode': mode, 'recruiting': bool(record['recruiting']), 'invite': record['invite'],
+                item.update(self.store.release(db, item['id']))
+            result = {'mode': mode, 'recruiting': bool(record['recruiting']), 'invite': record['invite'],
                     'active': active,
                     'saved_draft': json.loads(saved_draft['protocol']) if saved_draft else None,
                     'editor_version': saved_draft['token'] if saved_draft else str(record['revision'] or 0),
                     'draft': create_initial(), 'revisions': revisions, 'image_provider': self.image_name,
-                    'next_version': release_info(version_info(mode, max((r['version_no'] for r in revisions), default=0)+1))['release_code']}
+                    'next_version': release_info(version_info(mode, max((r['version_no'] for r in revisions), default=0)+1), FEATURE_VERSION)['release_code']}
+            if include_editor:
+                config = result['saved_draft'] or (active['protocol'] if active else result['draft'])
+                if mode == 'pilot':
+                    result['pilot_template'] = pilot_protocol.template1221()
+                    result['model_rates'] = pilot_protocol.MODELS
+                    from . import pilot_provider
+                    result['generation_status']=dict(demo=self.jobs.demo,enabled=self.jobs.enabled(),local_live=self.local_live,
+                        key=bool(pilot_provider.credential()),host=pilot_provider.endpoint()[0],
+                        transport=pilot_provider.endpoint()[1])
+                result['flow_editor'] = {'schema': editor_schema(), **self.inspect_protocol(config, active['protocol'] if active else None)}
+            return result
+
+    def inspect_protocol(self, config, previous=None):
+        if pilot_protocol.is_pilot(config):
+            return pilot_protocol.inspect(config,previous)
+        if pilot_protocol.is_pilot(previous):
+            previous = None
+        errors, warnings = [], []
+        try:
+            validate(config)
+        except ValueError as error:
+            errors.append(str(error))
+        try:
+            graph = describe(config, bool(self.image_name))
+            changes = differences(previous, config)
+        except (ValueError, KeyError, TypeError) as error:
+            return {'valid': False, 'errors': list(dict.fromkeys(errors + [str(error)])), 'warnings': [], 'graph': None, 'changes': []}
+        flow = flow_for(config)
+        if flow['suggestion']['display'] == 'expand':
+            warnings.append('AI 建议改为点击展开：实际打开时才记录暴露事件；未打开将标记为未暴露。')
+        if any(s['end'] == 'submit' for k,s in flow['steps'].items() if k in TIMED):
+            warnings.append('部分作答步骤改为手动结束，不再到时自动跳转。')
+        for key, step in flow['steps'].items():
+            if step['end'] == 'submit' and key in TIMED and '计时结束' in step['description']:
+                warnings.append(step['title'] + '的说明仍提到“计时结束”，请核对是否与手动结束设置一致。')
+        if flow['recovery']['low']['position'] != flow['recovery']['high']['position']:
+            warnings.append('两种恢复条件的按钮区域不同；除点击成本外，位置也发生变化，请核对是否属于有意操控。')
+        if any(flow['recovery']['low'][key] != flow['recovery']['high'][key] for key in ('show_when', 'delay_seconds')):
+            warnings.append('两种恢复条件的按钮出现条件不同，请核对是否属于有意操控。')
+        return {'valid': not errors, 'errors': errors, 'warnings': warnings, 'graph': graph, 'changes': changes}
 
     def change_settings(self, mode, body):
         op = body.get('op')
@@ -130,6 +183,13 @@ class Study:
                 config = validate(body.get('protocol'), allow_incomplete=op == 'save_draft')
             except ValueError as error:
                 raise StudyError(str(error)) from error
+            if self.local_live and (not pilot_protocol.is_pilot(config)
+                                    or config['generation']['model'] != 'qwen-image-3.0'):
+                raise StudyError('本机实测固定使用阶段一与千问 3.0 标准版。')
+            if pilot_protocol.is_pilot(config) and mode != 'pilot':
+                raise StudyError('阶段一方案仅供预测试使用。')
+            if op=='revision' and pilot_protocol.is_pilot(config) and not (self.jobs.demo or self.jobs.enabled()):
+                raise StudyError('请完成图像服务配置后再发布。未发布的草稿可直接预览。',409)
             if op == 'revision' and mode == 'formal':
                 if not body.get('confirmed'):
                     raise StudyError('请确认已核对正式材料和知情同意说明。')
@@ -159,6 +219,8 @@ class Study:
                     raise StudyError('招募状态无效。')
                 if recruiting and not record['revision']:
                     raise StudyError('请先保存方案，再开放招募。')
+                if recruiting and pilot_protocol.is_pilot(self.store.revision(db,record['revision'])['protocol']) and not (self.jobs.demo or self.jobs.enabled()):
+                    raise StudyError('请先配置生图服务并明确开启真实调用。',409)
                 if recruiting and self.store.revision(db, record['revision'])['image_provider'] != self.image_name:
                     raise StudyError('当前图像插件与方案版本不一致，请先保存对应的新版本。', 409)
                 db.execute('UPDATE modes SET recruiting=? WHERE id=?', (recruiting, mode))
@@ -193,11 +255,18 @@ class Study:
             protocol = version['protocol']
             return {'mode': mode, 'open': bool(record['recruiting']) and (not personal or personal['revision'] == record['revision']), 'title': protocol['title'],
                     'consent': protocol['consent'], 'contact': protocol['contact'],
-                    'adult_only': protocol['adult_only'], 'version_code': version['version_code'], **release_info(version),
+                    'pilot': pilot_protocol.is_pilot(protocol), 'demo': self.jobs.demo,
+                    'two_stage': pilot_protocol.two_stage(protocol),
+                    'adult_only': protocol['adult_only'], 'version_code': version['version_code'], **self.store.release(db, version['id']),
                     'invitation_label': personal['label'] if personal else None,
                     'reserved_code': personal['participant_code'] if personal else None}
 
-    def join(self, mode, body):
+    def join(self, mode, body, *, test_group=None):
+        if self.local_live or self.local_picker and test_group is not None:
+            if mode != 'pilot' or test_group not in ('random', *pilot_protocol.BRANCH):
+                raise StudyError('请在本机实测入口选择分组。')
+        elif test_group is not None:
+            raise StudyError('普通实验入口不接受指定分组。', 403)
         invite, nonce = body.get('invite'), body.get('nonce')
         if body.get('consent') is not True:
             raise StudyError('请确认知情同意。')
@@ -241,7 +310,17 @@ class Study:
                          'consented': timestamp(now),
                          'adult_declared': True if protocol['adult_only'] else None,
                          'image': {'status': 'pending', 'rounds': [], 'job': None}}
-                state['enrolled_release'] = state['last_release'] = release_info(self.store.revision(db, revision))['release_code']
+                if pilot_protocol.is_pilot(protocol):
+                    if any(h['scope']=='study' for h in self.jobs.holds(db)) or not (self.jobs.demo or self.jobs.enabled()):
+                        raise StudyError('暂未开放本轮实验，请联系研究人员。',409)
+                    state.update(phase='pre',started=now,pilot=True)
+                    if pilot_protocol.two_stage(protocol):
+                        state['two_stage'] = True
+                        if protocol['flow'].get('retain_first'):
+                            state['retain_first'] = True
+                    if self.local_live or self.local_picker and state.get('two_stage'):
+                        state['test_group'] = test_group or 'random'
+                state['enrolled_release'] = state['last_release'] = self.store.release(db, revision)['release_code']
                 if personal:
                     state['invitation_label'] = personal['label']
                     parent = db.execute('SELECT participant FROM restart_links WHERE invitation=?', (personal['id'],)).fetchone()
@@ -252,7 +331,7 @@ class Study:
                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
                            (pid, mode, revision, now, now, digest(token), digest(recovery),
                             nonce_hash, secrets.token_hex(16), dumps(state), participant_no, participant_code))
-                self.store.event(db, pid, now, 'main_brief', 'consented', revision=revision, brief=brief)
+                self.store.event(db, pid, now, state['phase'], 'consented', revision=revision, brief=brief)
                 if personal:
                     db.execute('UPDATE invitations SET participant=? WHERE id=? AND participant IS NULL', (pid, personal['id']))
         self.store.sync(pid)
@@ -296,12 +375,14 @@ class Study:
     def view(self, mode, token):
         with self.store.lock:
             row = self.authenticate(self.store.db, mode, token)
+        if self.jobs.demo and json.loads(row['data'])['phase']=='generate':
+            self.jobs.simulate(row['id'])
         self.expire(row['id'])
         with self.store.lock:
             db = self.store.db
             row = self.authenticate(db, mode, token)
             state = json.loads(row['data'])
-            revision = self.store.revision(db, row['revision'])
+            revision = self.store.revision(db, row['revision'], state.get('enrolled_release', '0.0.0'))
             return self.public_state(row, state, revision['protocol'])
 
     def public_state(self, row, state, protocol):
@@ -309,7 +390,7 @@ class Study:
         version = self.store.revision(self.store.db, row['revision'])
         result = {'id': row['id'], 'phase': phase, 'seq': state['seq'], 'title': protocol['title'],
                   'participant_code': row['participant_code'], 'version_code': version['version_code'],
-                  **release_info(version),
+                  **self.store.release(self.store.db, row['revision']),
                   'phase_name': PHASE_NAMES[phase], 'contact': protocol['contact'],
                   'started': state['started'], 'deadline': state['deadline'],
                   'now': self.clock(), 'edit_version': state['edit_version'],
@@ -323,6 +404,9 @@ class Study:
         result['restart_allowed'] = row['mode'] == 'pilot'
         challenge = state.get('restart_challenge')
         result['restart_challenge'] = challenge
+        if state.get('pilot'):
+            return pilot.view(self,result,state,protocol)
+        result['presentation'] = phase_rules(protocol, phase)
         if phase in TERMINAL:
             return result
         main, timing = state['main'], state['timing']
@@ -336,6 +420,8 @@ class Study:
                 result['chosen'] = find(brief['intentions'], main['intent'])['label']
             if phase == 'main_edit' and active:
                 result.update(own=main['original'], ai=main['ai'], restore_step=main.get('restore_step', 0))
+                profile = recovery_rules(protocol, main['group'])
+                result['recovery_ui'] = {**profile, **recovery_availability(profile, state, self.clock())}
             if phase == 'main_image':
                 result['final'] = main['final']
                 result['image'] = {key: state['image'][key] for key in ('status', 'rounds')}
@@ -344,7 +430,10 @@ class Study:
             result['brief'] = self.public_brief(brief)
             if phase == 'timing_intro':
                 result['intentions'] = brief['intentions']
-            if active and phase in {'timing_suggestion', 'timing_final'}:
+            if phase == 'timing_suggestion':
+                result['suggestion_ui'] = flow_for(protocol)['suggestion']
+            if active and (phase == 'timing_final' or phase == 'timing_suggestion' and
+                    (flow_for(protocol)['suggestion']['display'] == 'automatic' or state.get('suggestion_open'))):
                 result['suggestion'] = find(brief['suggestions'], timing['suggestion'])['text']
             if active and phase == 'timing_final':
                 result['ideas'] = timing.get('ideas', {})
@@ -358,6 +447,7 @@ class Study:
         state.pop('recovery_seconds', None)
         state.pop('recovery_timer_seconds', None)
         state.pop('page_draft', None)
+        state.pop('suggestion_open', None)
         state.update(phase=phase, seq=state['seq']+1, entered=now, started=None, deadline=None,
                      edit_version=0, work={}, work_version=None)
         self.store.event(db, pid, now, phase, 'phase_entered', previous=previous)
@@ -378,12 +468,12 @@ class Study:
                 state = json.loads(row['data'])
                 if body.get('seq') != state['seq']:
                     raise StudyError('进度已更新，正在读取最新记录。', 409, 'stale_phase')
-                revision = self.store.revision(db, row['revision'])
+                revision = self.store.revision(db, row['revision'], state.get('enrolled_release', '0.0.0'))
                 now = self.clock()
                 if state['deadline'] is not None and now >= state['deadline']:
                     raise StudyError('本阶段计时已结束。', 409, 'stale_phase')
                 job = self.handle(db, row, state, revision, body, now)
-                release = release_info(revision)['release_code']
+                release = self.store.release(db, row['revision'])['release_code']
                 if state.get('last_release') != release:
                     self.store.event(db, pid, now, state['phase'], 'feature_release_used', release=release)
                 state['last_release'] = release
@@ -421,17 +511,21 @@ class Study:
         if state.get('pause'):
             raise StudyError('实验已暂停，请先继续实验。', 409, 'paused')
         if op == 'withdraw':
+            if state.get('pilot') and state['image'].get('job'):
+                state['image'].update(job=None,status='withdrawn')
             state['withdrawal'] = {'at': timestamp(now), 'phase': phase,
                                    'reason': read_text(body, 'reason', 500), 'work': state['work']}
             self.store.event(db, pid, now, phase, 'withdrawal')
             self.transition(db, pid, state, 'withdrawn', now)
             return None
+        if state.get('pilot'):
+            return pilot.handle(self,db,row,state,protocol,body,now)
         if op == 'start' and phase in TIMED and state['started'] is None:
             state['started'] = now
             state['phase_pause_seconds'] = 0
             seconds = state.pop('recovery_seconds', protocol['durations_seconds'][phase])
             state['recovery_timer_seconds'] = seconds
-            state['deadline'] = now + seconds
+            state['deadline'] = now + seconds if phase_rules(protocol, phase)['end'] != 'submit' else None
             restored = state.pop('recovery_work', None)
             if restored is not None:
                 state['work'] = restored
@@ -441,11 +535,20 @@ class Study:
                 state['work_version'] = self.store.version(db, pid, now, phase, 'ai_working_draft', state['work'])
                 main['ai_version'] = state['work_version']
             self.store.event(db, pid, now, phase, 'phase_started', deadline_at=timestamp(state['deadline']))
-            if phase == 'timing_suggestion':
+            if phase == 'timing_suggestion' and flow_for(protocol)['suggestion']['display'] == 'automatic':
+                timing['suggestion_exposed_at'] = timestamp(now)
                 self.store.event(db, pid, now, phase, 'suggestion_exposed', suggestion=timing['suggestion'])
             return None
         if phase in TIMED and state['started'] is None:
             raise StudyError('请先开始本阶段。')
+        if op == 'submit' and phase in TIMED and phase_rules(protocol, phase)['end'] == 'timeout':
+            raise StudyError('该步骤须等待计时结束。', 409)
+        if phase == 'timing_suggestion' and op == 'suggestion_open':
+            if not state.get('suggestion_open'):
+                state['suggestion_open'] = True
+                timing['suggestion_exposed_at'] = timestamp(now)
+                self.store.event(db, pid, now, phase, 'suggestion_exposed', suggestion=timing['suggestion'], method='expanded')
+            return None
         if phase in DRAFT_PHASES and op in {'save', 'submit'}:
             content = normalize_content(phase, body.get('content'))
             if body.get('edit_version') != state['edit_version'] and content != state['work']:
@@ -506,35 +609,42 @@ class Study:
                 raise StudyError('请选择一项优先意图。')
             timing.update(intent=intent, intent_label=find(brief['intentions'], intent)['label'],
                           intent_at=timestamp(now))
-            timing['entry'] = self.draw(db, [row['revision'], 'timing', main['group'],
+            timing['path'] = self.draw(db, [row['revision'], 'timing', main['group'],
                                             timing['brief'], timing['suggestion']], ['early', 'late'])
+            timing['entry'] = timing_semantic(timing_order(protocol, timing))
             self.store.event(db, pid, now, phase, 'timing_randomized', **timing)
-            self.transition(db, pid, state, 'timing_suggestion' if timing['entry'] == 'early' else 'timing_ideas', now)
+            self.transition(db, pid, state, timing_order(protocol, timing)[0], now)
         elif phase == 'timing_suggestion' and op == 'submit':
-            raise StudyError('请等待建议阅读计时结束。', 409)
+            if not timing.get('suggestion_exposed_at'):
+                raise StudyError('请先展开建议后继续。', 409)
+            self.finish_timed(db, row, state, revision, now, False)
         else:
             raise StudyError('此操作在当前阶段不可用。', 409)
         return None
 
     def restore(self, db, pid, state, body, now):
         main = state['main']
-        high = GROUPS[main['group']]['friction'] == 'high'
+        revision_id = db.execute('SELECT revision FROM participants WHERE id=?', (pid,)).fetchone()['revision']
+        profile = recovery_rules(self.store.revision(db, revision_id)['protocol'], main['group'])
+        if not recovery_availability(profile, state, now)['available']:
+            raise StudyError('恢复按钮的出现条件尚未满足。', 409)
+        path = profile['path']
         op = body.get('op')
         step = main.get('restore_step', 0)
         if op == 'restore_open':
             self.store.event(db, pid, now, 'main_edit', 'restore_opened')
-            if high:
-                main['restore_step'] = 1
+            if path != 'direct':
+                main['restore_step'] = 1 if path == 'history_confirm' else 2
                 return
-        elif op == 'restore_select' and high and step == 1:
+        elif op == 'restore_select' and path == 'history_confirm' and step == 1:
             main['restore_step'] = 2
             self.store.event(db, pid, now, 'main_edit', 'restore_version_selected')
             return
-        elif op == 'restore_cancel' and high and step in {1, 2}:
+        elif op == 'restore_cancel' and path != 'direct' and step in {1, 2}:
             main['restore_step'] = 0
             self.store.event(db, pid, now, 'main_edit', 'restore_cancelled')
             return
-        elif op != 'restore_confirm' or not high or step != 2:
+        elif op != 'restore_confirm' or path == 'direct' or step != 2:
             raise StudyError('请按页面提示选择原稿版本。', 409)
         if body.get('edit_version') != state['edit_version']:
             raise StudyError('请先保存或刷新当前稿件。', 409, 'stale_edit')
@@ -595,11 +705,15 @@ class Study:
             self.store.event(db, pid, now, phase, 'image_skipped', reason=state['image']['status'])
             self.transition(db, pid, state, 'main_post', now)
         elif phase == 'timing_suggestion':
-            target = 'timing_ideas' if timing['entry'] == 'early' else 'timing_final'
+            if not timing.get('suggestion_exposed_at'):
+                state['missing'].append({'phase': phase, 'reason': 'suggestion_not_opened', 'at': timestamp(now)})
+            order = timing_order(protocol, timing)
+            target = order[order.index(phase) + 1]
             self.transition(db, pid, state, target, now)
         elif phase == 'timing_ideas':
             timing.update(ideas=content, ideas_complete=valid, ideas_at=timestamp(frozen_at), ideas_version=version, ideas_method=method)
-            target = 'timing_suggestion' if timing['entry'] == 'late' else 'timing_final'
+            order = timing_order(protocol, timing)
+            target = order[order.index(phase) + 1]
             self.transition(db, pid, state, target, now)
         elif phase == 'timing_final':
             timing.update(final=content, final_complete=valid, final_at=timestamp(frozen_at), final_version=version, final_method=method)
@@ -627,7 +741,10 @@ class Study:
                 "SELECT id FROM participants WHERE json_extract(data,'$.deadline')<=?", (self.clock(),))]
         for pid in pids:
             self.expire(pid)
+        self.jobs.tick()
         self.store.sync_pending()
+        if getattr(self, 'previews', None):
+            self.previews.tick()
 
     def image_action(self, db, row, state, revision, body, now):
         pid, op = row['id'], body.get('op')

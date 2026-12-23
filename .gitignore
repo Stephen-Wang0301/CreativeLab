@@ -12,6 +12,9 @@
 !/.githooks/*
 !/study/
 !/study/**
+/study/**/*.html
+!/study/web/participant.html
+!/study/web/research.html
 !/tests/
 !/tests/*.py
 !/deployment/
