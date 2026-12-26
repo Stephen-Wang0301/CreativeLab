@@ -28,33 +28,64 @@
     // A receipt is sent after decode and a visible layout. The server gates the next step.
     // The server counts only short, acknowledged intervals with X1 on screen.
     function viewFirst(image, job, output, meter, receipt) {
-      let seen=receipt.viewed, active=true, last=performance.now(), fail=0;
-      const update=async()=>{
+      const total=s.view_seconds, fill=meter.firstElementChild, hint=meter.nextElementSibling;
+      const reduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
+      // The animation uses visible browser time. Only the server can unlock advancement.
+      let seen=receipt.viewed, displayed=seen, last=performance.now(), next=last+900;
+      let active=true, watching=true, pending=false, advancing=false, fail=0, seconds;
+      const sync=async (now, visibleNow)=>{
+        pending=true;
+        const v=await tryRecord("view_tick",{job,visible:visibleNow});
+        pending=false;
         if(!alive())return;
-        const watching=visible(image) && !busy();
-        if(watching!==active || (watching && performance.now()-last>=Math.min(950,(s.view_seconds-seen)*1000))) {
-          const v=await tryRecord("view_tick",{job,visible:watching});
-          if(!alive())return;
-          if(!v){
-            if(++fail>=3){err.hidden=false;refresh();}
-            setTimeout(update,600);
-            return;
-          }
-          last=performance.now();active=watching;seen=v.viewed;
-          fail=0;err.hidden=true;
+        if(!v){
+          next=performance.now()+600;
+          if(++fail===3){err.hidden=false;refresh();}
+          return;
         }
-        const left=Math.max(0,s.view_seconds-seen);
-        output.textContent=Math.ceil(left)+" 秒";
-        meter.setAttribute("aria-valuenow",Math.ceil(left));
-        meter.firstElementChild.style.transform="scaleX("+(left/s.view_seconds)+")";
-        meter.nextElementSibling.textContent=watching?"稍作等待进入实验后续阶段":"查看暂停，请将图片移回可见区域";
-        if(watching && seen>=s.view_seconds && !busy()){
-          await act("advance",{job});
-          if(!alive())return;
-        }
-        setTimeout(update,130);
+        fail=0;err.hidden=true;
+        seen=Math.max(seen,v.viewed);
+        active=visibleNow;
+        // Measure the interval from dispatch. A slow reply must not add a second wait.
+        next=now+Math.min(900,Math.max(100,(total-seen)*1000));
       };
-      update();
+      const reset=()=>{last=performance.now();watching=false;next=0;};
+      document.addEventListener("visibilitychange",reset);
+      const frame=now=>{
+        if(!alive()){
+          document.removeEventListener("visibilitychange",reset);
+          return;
+        }
+        const wasWatching=watching;
+        watching=visible(image) && !busy();
+        // Never count a sleeping tab or interpolate indefinitely through a lost connection.
+        if(watching && wasWatching){
+          const dt=Math.max(0,Math.min(0.2,(now-last)/1000));
+          displayed=Math.min(total,seen+3.25,displayed+dt);
+        }
+        last=now;
+        const left=Math.max(0,total-displayed), value=Math.ceil(left);
+        if(value!==seconds){
+          seconds=value;
+          output.textContent=value+" 秒";
+          meter.setAttribute("aria-valuenow",value);
+        }
+        const scale="scaleX("+((reduced?value:left)/total)+")";
+        if(fill.style.transform!==scale)fill.style.transform=scale;
+        const msg=advancing || !left || displayed>=seen+3.25 ? "正在确认查看时间…"
+          : watching?"稍作等待进入实验后续阶段":"查看暂停，请将图片移回可见区域";
+        if(hint.textContent!==msg)hint.textContent=msg;
+        if(!pending && !advancing){
+          if(watching && !left && seen>=total && now>=next){
+            advancing=true;
+            act("advance",{job}).finally(()=>{advancing=false;next=performance.now()+1000;});
+          }else if(seen<total && ((active!==watching && !fail) || ((watching || fail) && now>=next))){
+            sync(now,watching);
+          }
+        }
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
     }
     function gate(target,controls,job,err,onShow) {
       let loaded=!job, running=false,tries=0;
@@ -121,8 +152,11 @@
       root.append(head,s.final?div("pr-grid",img(s.final,s.stages||3),card(form)):card(form));
       return [root];
     }
+    const briefCopy=two && s.brief.brief==="请为「一豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋 200 克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，让他们对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
+      ? "请为「一豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋200克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
+      : s.brief.brief;
     const brief=div("stack",cap("创作任务"),h(s.brief.title),
-      div("pr-brief-copy",s.brief.brief.split(/\r?\n\s*\r?\n/).map(part=>text(part))));
+      div("pr-brief-copy",briefCopy.split(/\r?\n\s*\r?\n/).map(part=>text(part))));
     if(s.diagram)brief.append(el("figure",{class:"pr-diagram"},
       el("figcaption",{class:"hint"},"你马上将要创作的图片作为商品主图，会被放在红框中。"),
       el("img",{src:(s.preview?"/research/assets/":"/assets/")+s.diagram,alt:"两行电商商品列表。红色箭头指向左侧的主图位置。"})));
@@ -204,7 +238,7 @@
       const drafts=pair();
       const guide=two ? el("p",{class:"hint pr-choice-guide"},
         el("span",{class:"pr-beside"},"左侧"),el("span",{class:"pr-above"},"上方"),
-        "是AI建议与你本人第一轮提交的提示词，请选择第二阶段的编辑起点，你在下一阶段还有一次修改并提交生图的机会。第二阶段为自由修改，可以看到自己的提示词和AI建议。")
+        "是AI建议的提示词与你本人提交的提示词初稿，请选择编辑起点，你还有一次修改并提交提示词生图的机会。")
         : text("选择后，你可以自由修改提示词。","hint");
       const section=card(cap(round+" · 选择编辑起点"),div("pr-options",drafts,
         div("stack pr-choice-panel",h("从哪里继续？"),guide,options,err)));

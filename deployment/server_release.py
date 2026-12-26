@@ -112,7 +112,7 @@ def wait_healthy():
 
 def data_summary(root):
     result = {}
-    for name in ('data', 'data/quick-demo'):
+    for name in ('data', 'data/quick-demo', 'data/online/sim/quick-demo', 'data/online/live/stage-one-live', 'data/online/formal', 'data/online/rehearsal'):
         path = root / name / '_system/study.sqlite3'
         if path.is_file():
             db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
@@ -174,18 +174,38 @@ def preflight(root, files):
 
 def check_data_compatibility(root, files):
     """Old engines cannot safely handle a frozen timer or a sealed restart."""
+    if (root / 'private/online/data-volume').exists() and (
+            'study/host_storage.py' not in files or b'data_root(BASE)' not in files.get('run.py', b'')
+            or b'data_root(ROOT)' not in files.get('study/online.py', b'')):
+        raise RuntimeError('Target release does not support the dedicated experiment disk.')
+    if (root / 'data/online/rehearsal/_system/study.sqlite3').is_file() and (
+            b'cohort_limits' not in files.get('study/recruitment.py', b'') or
+            b'rehearsal' not in files.get('study/online.py', b'') or
+            b'recruitment.status' not in files.get('study/engine.py', b'')):
+        raise RuntimeError('Target code does not support per-arm limits and formal rehearsal.')
+    if (root / 'data/online/formal/_system/study.sqlite3').is_file() and (
+            b'def seed_formal(' not in files.get('study/online.py', b'') or
+            b'equal_until_full' not in files.get('study/pilot_protocol.py', b'')):
+        raise RuntimeError('Target code does not support the active formal cohort.')
+    if (root / 'private/online/enabled').is_file() and (
+            'study/online.py' not in files or b'attach(participant, fixed, stop)' not in files.get('study/launch.py', b'')):
+        raise RuntimeError('Target code does not support the active online pilots.')
     supports_pause = 'study/participation.py' in files and b"'restarted'" in files.get('study/engine.py', b'')
     supports_flow = 'study/flow.py' in files and b'phase_rules' in files.get('study/engine.py', b'')
     supports_pilot = 'study/pilot.py' in files and b'pilot.handle' in files.get('study/engine.py', b'')
     supports_materials = (b'release_protocols' in files.get('study/storage.py', b'')
                           and b"state.get('enrolled_release'" in files.get('study/engine.py', b''))
-    if supports_pause and supports_flow and supports_pilot and supports_materials:
+    supports_short_ids = b'V[0-9]{2,}-P[0-9]{3,}' in files.get('study/engine.py', b'')
+    if supports_pause and supports_flow and supports_pilot and supports_materials and supports_short_ids:
         return
-    for name in ('data', 'data/quick-demo'):
+    for name in ('data', 'data/quick-demo', 'data/online/sim/quick-demo', 'data/online/live/stage-one-live', 'data/online/formal', 'data/online/rehearsal'):
         path = root / name / '_system/study.sqlite3'
         if not path.is_file():
             continue
         with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+            if not supports_short_ids and any(col[1] == 'participant_code' for col in db.execute('PRAGMA table_info(participants)')):
+                if db.execute("SELECT 1 FROM participants WHERE participant_code LIKE '%-V%-P%' AND (instr(participant_code,'-P')-instr(participant_code,'-V') < 6 OR length(participant_code)-instr(participant_code,'-P') < 7) LIMIT 1").fetchone():
+                    raise RuntimeError('Target code cannot resume participants with compact identifiers.')
             if not supports_materials and db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='release_protocols'").fetchone():
                 if db.execute('SELECT 1 FROM release_protocols LIMIT 1').fetchone():
@@ -220,7 +240,9 @@ def apply(root, service_name, files, manifest, expected):
     write_archive(folder / 'before.zip', old)
     write_archive(folder / 'after.zip', files)
     # Online SQLite snapshots are taken before stopping the application.
-    backup = subprocess.run([str(root / '.venv/bin/python'), str(root / 'deployment/backup.py')],
+    # Use the reviewed deployment helper even when upgrading an older backup script.
+    backup = subprocess.run([str(root / '.venv/bin/python'), '-B',
+                             str(root / '.runtime/control/backup.py'), '--experiment-only'],
                             check=True, capture_output=True, text=True, timeout=120)
     backup_info = json.loads(backup.stdout)
     record = {**manifest, 'backup': backup_info['archive'], 'status': 'prepared'}

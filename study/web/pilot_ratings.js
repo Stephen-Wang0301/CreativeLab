@@ -42,7 +42,7 @@
     }
     function actions(link) {
       if (!localURL) return "本机入口不可用";
-      const href = new URL("/rate/#key=" + encodeURIComponent(link.key), localURL).href;
+      const href = new URL(Creative.route("/rate/#key=" + encodeURIComponent(link.key)), localURL).href;
       return row(link.completed === link.total && el("span", {class:"pill"}, "已完成"),
         button("复制链接", async () => {
         try {

@@ -74,7 +74,7 @@ class Jobs:
         rev = person['revision'] if person else None
         pid = person['id'] if person else None
         model = settings['model']
-        if self.study.local_live and (not person or trial or model != 'qwen-image-3.0' or self.demo):
+        if (self.study.local_live or (self.study.online_formal and not self.demo)) and (not person or trial or model != 'qwen-image-3.0' or self.demo):
             raise StudyError('本机实测仅支持在创作任务中提交千问 3.0 标准版。', 409)
         if not self.demo and not self.enabled():
             raise StudyError('图像服务未启用，请联系研究人员。你的文字可继续保存。', 409)
@@ -114,7 +114,7 @@ class Jobs:
         return dict(ok=True)
 
     def trial(self, body):
-        if self.study.local_live:
+        if self.study.local_live or self.study.online_formal:
             raise StudyError('单图对比请使用独立的接口联调入口。', 409)
         model = body.get('model')
         prompt, seed, key = body.get('prompt'), body.get('seed'), body.get('command')

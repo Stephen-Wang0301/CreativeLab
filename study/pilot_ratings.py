@@ -60,7 +60,7 @@ def by_participant(db, revision):
     for row in db.execute(
         """SELECT r.participant, r.task, r.score FROM ratings r
            JOIN participants p ON p.id=r.participant
-           WHERE p.mode='pilot' AND p.revision=? AND r.task IN ('x2_expert', 'x2_consumer')""",
+           WHERE p.revision=? AND r.task IN ('x2_expert', 'x2_consumer')""",
         (revision,),
     ):
         ratings[row['participant']].append(dict(task=row['task'], score=json.loads(row['score'])))
@@ -108,7 +108,7 @@ def tables(archive, bundles, protocol, csv_bytes):
 def _batch(db, revision):
     if type(revision) is not int or not 0 < revision < 2**63:
         raise StudyError('请选择要评审的内容版本。')
-    row = db.execute("SELECT protocol FROM revisions WHERE mode='pilot' AND id=?", (revision,)).fetchone()
+    row = db.execute("SELECT protocol FROM revisions WHERE id=?", (revision,)).fetchone()
     if row:
         config = json.loads(row['protocol'])
         if two_stage(config):
@@ -118,7 +118,7 @@ def _batch(db, revision):
 
 def _works(store, revision):
     """The assignment inventory is independent of enrollment and ongoing participants."""
-    rows = store.db.execute("SELECT * FROM participants WHERE mode='pilot' AND revision=? ORDER BY participant_no",
+    rows = store.db.execute("SELECT * FROM participants WHERE revision=? ORDER BY participant_no",
                             (revision,))
     for row in rows:
         state = json.loads(row['data'])
@@ -191,7 +191,7 @@ def _current(store, link, *, check_image=True):
     if link['completed'] >= len(plan):
         raise StudyError('已完成全部评价。', 409)
     pid, filename = plan[link['completed']]
-    row = store.db.execute("SELECT * FROM participants WHERE mode='pilot' AND id=? AND revision=?",
+    row = store.db.execute("SELECT * FROM participants WHERE id=? AND revision=?",
                            (pid, link['revision'])).fetchone()
     if row and _final(json.loads(row['data'])) == filename:
         path = store.participant_path(row) / 'images' / filename
@@ -322,16 +322,19 @@ PAGE = """<!doctype html>
 
 def install(public, admin, study, network, same_origin_json):
     """Share the host apps' local-only scope, admin authentication, CSP and JSON checks."""
-    study.x2_ratings_local = network.get('access') == 'local' and not network.get('api_lab')
+    online = study.online_pilot and network.get('online_mode') in ('sim', 'live', 'formal', 'rehearsal')
+    study.x2_ratings_local = (online or network.get('access') == 'local') and not network.get('api_lab')
     if not study.x2_ratings_local:
         return
     store = study.store
 
     def local():
+        if online and request.is_secure and request.remote_addr == '127.0.0.1':
+            return
         if request.remote_addr != '127.0.0.1' or request.host.partition(':')[0] not in ('127.0.0.1', 'localhost'):
             raise StudyError('评审仅限本机访问。', 404)
 
-    @admin.post('/research/api/pilot/x2-ratings')
+    @admin.post('/research/api/formal/x2-ratings' if study.online_formal else '/research/api/pilot/x2-ratings')
     def x2_manage():
         local()
         body = same_origin_json()

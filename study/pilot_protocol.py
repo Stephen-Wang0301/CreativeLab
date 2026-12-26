@@ -136,9 +136,20 @@ def is_pilot(config):
     return isinstance(config, dict) and config.get('schema') in ('creative-3r-v1', TWO)
 
 
-def validate_pilot(config, draft=False):
+def formal_template():
+    """First independent two-arm cohort, using the frozen 0.4.3 creative materials."""
+    cfg = template1221()
+    cfg.update(cap=40, label='正式实验 · 咖啡豆主图 · 首批')
+    cfg['flow'].update(advice_round={'G1': 1, 'G2': 1},
+                       order={g: ORDER[g] for g in ('G1', 'G2')},
+                       allocation={'at': 'enrollment', 'rule': 'equal_until_full',
+                                   'limits': {'G1': 20, 'G2': 20}})
+    return cfg
+
+
+def validate_pilot(config, draft=False, *, formal=False):
     two = two_stage(config)
-    base = template1221() if two else template()
+    base = formal_template() if formal else template1221() if two else template()
 
     def check(ok, reason):
         if not ok:
@@ -154,6 +165,8 @@ def validate_pilot(config, draft=False):
         check(type(x) is int and a <= x <= b, f'数值须为 {a} 至 {b} 的整数。')
 
     keys(config, base)
+    if formal:
+        check(two and dumps(config) == dumps(base), '请核对首批正式实验的冻结设置。')
     for key in ('label', 'title', 'consent', 'contact'):
         words(config[key], 3000 if key == 'consent' else 300)
     check(config['adult_only'] is True, '本次预测试仅限成年人。')
@@ -183,9 +196,9 @@ def validate_pilot(config, draft=False):
                 obj[k] == spec[k] and type(obj[k]) is type(spec[k]),
                 '请保持分组、图片数量、原文提交和固定种子规则。',
             )
-    check(all(type(f['advice_round'][k]) == type(v) for k, v in BRANCH.items()), '分组时点无效。')
+    check(all(type(f['advice_round'][k]) == type(v) for k, v in base['flow']['advice_round'].items()), '分组时点无效。')
     if two:
-        check(f['order'] == ORDER and f['diagram'] == base['flow']['diagram'], '请核对呈现顺序和图例。')
+        check(f['order'] == base['flow']['order'] and f['diagram'] == base['flow']['diagram'], '请核对呈现顺序和图例。')
         # Previously frozen material and existing previews use a 30-second window.
         check(type(f['first_view_seconds']) is int and f['first_view_seconds'] in (20, 30),
               '首图查看时间应为 20 秒，历史方案可保留 30 秒。')
@@ -243,9 +256,9 @@ def validate_pilot(config, draft=False):
     return copy.deepcopy(config)
 
 
-def inspect(config, previous):
+def inspect(config, previous, *, formal=False):
     try:
-        validate_pilot(config)
+        validate_pilot(config, formal=formal)
     except ValueError as e:
         return dict(valid=False, errors=[str(e)], warnings=[], graph=None, changes=[])
     changes = [k for k, v in config.items() if not previous or v != previous.get(k)]

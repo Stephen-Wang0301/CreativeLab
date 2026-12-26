@@ -7,7 +7,10 @@
   const nav = document.getElementById("research-nav");
   const logout = document.getElementById("logout");
   const connection = document.getElementById("connection");
-  const modes = {pilot: "预试", formal: "正式"};
+  const environments={"/formal":"正式实验 · 真实生图","/rehearsal":"正式实验 · 模拟生图","/sim":"内部测试 · 模拟生图","/live":"内部测试 · 真实生图"};
+  const rehearsal = Creative.mount === "/rehearsal";
+  const formalCohort = Creative.mount === "/formal" || rehearsal;
+  const modes = formalCohort ? {formal:"正式实验"} : Creative.mount ? {pilot:"内部测试"} : {pilot: "预试", formal: "正式"};
   const pages = {overview: "运行概览", protocol: "方案与招募", people: "参与者数据", analysis: "盲评与分析"};
   const imageNames = {
     queued:"排队中", sending:"提交中", poll:"生成中", download:"保存中", held:"等待恢复", uncertain:"待核对", done:"已保存", review:"内容审核",held_failure:"重试用尽",withdrawn:"已退出",
@@ -19,7 +22,7 @@
     main_brief: "阅读简报参考时长", main_draft: "独立原稿", main_edit: "编辑定稿",
     timing_suggestion: "建议阅读", timing_ideas: "两条构思", timing_final: "视觉提案",
   };
-  let mode = "pilot";
+  let mode = formalCohort ? "formal" : "pilot";
   let page = "overview";
   let protocolSection = "overview";
   let revision = "";
@@ -157,7 +160,7 @@
     setConnection(false, "等待登录");
     const key = el("input", {type: "password", autocomplete: "current-password", required: true});
     const form = el("form", {class: "stack"}, el("h1", {}, "登录研究后台"),
-      p("请输入研究后台访问密钥，可直接粘贴。", "subtle"),
+      p(Creative.mount ? "双击电脑上的「登录在线研究后台.bat」即可登录并切换四个实验环境。也可使用本环境的独立访问密钥。" : "请输入研究后台访问密钥，可直接粘贴。", "subtle"),
       field("访问密钥", key), row(el("button", {class: "button primary", type: "submit"}, "登录"),
         button("显示密钥", (event) => {
           key.type = key.type === "password" ? "text" : "password";
@@ -179,7 +182,8 @@
   function personalLink(invitation) {
     const net = health.network;
     const base = net.public_url || (net.admin_url ? new URL(net.admin_url).origin : null) || net.lan_url || net.local_url;
-    return base.replace(/\/$/, "") + "/p/" + mode + "/#invite=" + encodeURIComponent(invitation.token);
+    const suffix = Creative.mount ? "/" : "/p/" + mode + "/";
+    return base.replace(/\/$/, "") + suffix + "#invite=" + encodeURIComponent(invitation.token);
   }
 
   function showInvitation(invitation, caption = "个人邀请已生成") {
@@ -189,7 +193,7 @@
     const dialog = el("dialog", {"aria-label": caption}, el("div", {class: "stack"},
       el("h2", {}, caption), p("版本 " + releaseCode(invitation), "mono"),
       p("参与编号 " + invitation.participant_code, "mono"), input,
-      p("只发送给对应测试者。同一份链接用于同一次参与，重新打开会继续原记录；再次体验请生成另一份个人邀请。", "hint"),
+      p(Creative.mount ? "只发给对应参与者。此链接只用于恢复已有编号和进度。" : "只发送给对应测试者。同一份链接用于同一次参与，重新打开会继续原记录；再次体验请生成另一份个人邀请。", "hint"),
       row(button("复制个人邀请链接", async () => {
         notice(await copyText(link) ? "已复制个人邀请链接。" : "请手动复制链接。");
       }, "primary"), button("关闭", close))));
@@ -242,6 +246,63 @@
     dialog.showModal();
   }
 
+  function editQuotas() {
+    if (loading || busy) return;
+    const q = settings.quota;
+    const modal = el("dialog", {"aria-label":"调整招募名额"});
+    const message = p("", "hint");
+    const error = el("p",{role:"alert",class:"notice error",hidden:true});
+    const fields = {};
+    const saveButton=el("button",{type:"submit",class:"button primary"},"保存名额");
+    const close = () => { if (!busy) modal.close(); };
+    const data = () => Object.fromEntries(Object.entries(fields).map(([g,f])=>[g,f.valueAsNumber]));
+    function summary() {
+      const next=data(), arms=["G1","G2"];
+      const invalid=arms.find(g=>!fields[g].validity.valid);
+      saveButton.disabled=!!invalid || arms.every(g=>next[g]===q.limits[g]);
+      if(invalid){message.textContent=invalid+" 名额应为不低于 "+q.used[invalid]+" 的整数。";return;}
+      const left=arms.map(g=>next[g]-q.used[g]);
+      const right=left[0] && left[1] ? "两组等概率分配，一组满后只分到另一组。" :
+        left[0]+left[1] ? "后续仅分到 "+(left[0]?"G1":"G2")+"。" : "已满额，停止发放新编号。";
+      message.textContent="共 "+(next.G1+next.G2)+" 个名额，G1 还可招 "+left[0]+" 人，G2 还可招 "+left[1]+" 人。"+right+
+        (settings.recruiting?"":" 当前已暂停新报名，修改后仍保持暂停。");
+    }
+    const form=el("form",{class:"stack"},el("h2",{},"调整招募名额"),
+      p(environments[Creative.mount]+" · "+settings.active.release_code,"kicker"),
+      p("填写每组累计领号上限。补招 2 人时，将原上限从 20 改为 22。退出和未完成的编号继续计数。","hint"),
+      el("div",{class:"equal-columns"},["G1","G2"].map(g=>{
+        const input=fields[g]=el("input",{name:g,type:"number",min:q.used[g],max:10000,step:1,
+          value:q.limits[g],required:true,oninput:summary});
+        return field(g+(g==="G1"?" · 先选起点":" · 先看首图"),input,"已领号 "+q.used[g]+" 人");
+      })),message,error,row(saveButton,button("取消",close)));
+    form.addEventListener("submit",async event=>{
+      event.preventDefault();
+      if (busy || saveButton.disabled) return;
+      busy=true; saveButton.disabled=true; error.hidden=true;
+      try {
+        const saved=await api(url("settings"),{op:"quota",revision:q.revision,serial:q.serial,limits:data()});
+        pageCache.clear();
+        modal.close();
+        notice("已保存名额，G1 共 "+saved.limits.G1+" 人，G2 共 "+saved.limits.G2+" 人。邀请网址保持不变。");
+      } catch(e) {
+        error.textContent=e.message;
+        error.hidden=false;
+        summary();
+      } finally { busy=false; }
+      if(!modal.open) await load();
+    });
+    modal.addEventListener("cancel",e=>{if (busy) e.preventDefault();});
+    modal.addEventListener("close",()=>modal.remove());
+    modal.append(form);document.body.append(modal);summary();modal.showModal();
+  }
+
+  function quotaHistory(q) {
+    return el("details",{class:"panel"},el("summary",{},"名额调整记录 · "+q.history.length+" 次"),
+      p("初始名额　G1 "+q.initial.G1+" 人，G2 "+q.initial.G2+" 人。","hint"),
+      q.history.length ? table(["调整时间","G1 上限","G2 上限","调整时已领号 G1 / G2"],
+        q.history.slice().reverse().map(x=>[localTime(x.changed),x.G1,x.G2,x.enrolled_G1+" / "+x.enrolled_G2])) : null);
+  }
+
   function inviteCard() {
     const net = health.network;
     const publicMode = net.access === "pilot_tunnel" || net.access === "fixed";
@@ -252,6 +313,45 @@
         : (net.tunnel_status === "failed" ? "公网启动失败" : "公网未就绪")
       : net.lan_url ? "仅同一局域网" : "仅本机";
     const base = publicMode ? (verified || null) : net.lan_url;
+    if (formalCohort) {
+      const full = settings.full || (!!overview && overview.enrolled >= overview.cap);
+      const href = new URL(settings.entry_path, net.public_url).href;
+      const q=settings.quota;
+      const switchEnrollment = async () => {
+        if (busy || loading) return;
+        await transact(() => api(url("settings"), {op:"recruiting", value:!settings.recruiting}), "", false);
+        await load();
+      };
+      return card(title(rehearsal?"正式模拟 · 合作者体验":"正式招募 · 共用网址",
+          rehearsal?"按正式流程随机分组，不调用付费接口。此网址仅供团队演练。":"确认同意后按领号顺序分配编号。再次打开进入原记录。"),
+        row(button("调整招募名额",editQuotas),p("可继续招募　G1 "+q.remaining.G1+" 人　·　G2 "+q.remaining.G2+" 人","hint")),
+        quotaHistory(q),
+        p(full ? "名额已满，已领号的参与者仍可继续。" :
+          settings.recruiting ? (rehearsal?"仅供演练，领号和记录与正式数据分开。":"正在招募。请将同一条完整链接发给每位参与者。") : "已暂停新报名，已有参与者可继续。", "hint"),
+        settings.recruiting && !full && p(href,"mono local-path key-line"),
+        row(settings.recruiting && !full && el("a",{class:"button secondary",href,target:"_blank",rel:"noopener noreferrer"},"打开被试端"),
+          settings.recruiting && !full && button(rehearsal?"复制正式模拟网址":"复制正式被试网址",async () => {
+          notice(await copyText(href) ? (rehearsal?"已复制正式模拟网址。":"已复制正式实验网址。") : "请手动复制完整网址。");
+        },"primary"), !full && button(settings.recruiting ? "暂停新报名" : "开放新报名",switchEnrollment),
+        button("刷新状态", () => load())),
+        p("同一浏览器只领一个编号。清除站点数据、使用无痕窗口或换设备后仍可能重复报名。请结合时长和作答内容核查。","hint"));
+    }
+    if (Creative.mount === "/sim" || Creative.mount === "/live") {
+      const sim = Creative.mount === "/sim";
+      const name = sim ? "模拟内测" : "真实内测";
+      const href = new URL(settings.entry_path, net.public_url).href;
+      return card(title((sim ? "03 · " : "04 · ") + name,
+        sim ? "使用模拟图片，不调用生图接口。" : "每次提交都会调用千问生图，按实际调用计费。"),
+        p("可指定 G0、G1、G2 或随机分组。完成后可再测一次。内测链接仅供团队使用。","hint"),
+        el("details",{},el("summary",{},"查看完整内测网址"),p(href,"mono local-path key-line")),
+        row(el("a",{class:"button primary",href,target:"_blank",rel:"noopener noreferrer"},"打开"+name),
+          button("复制"+name+"网址",async()=>{
+            if (await copyText(href)) notice("已复制"+name+"网址，仅供内部使用。");
+            else window.prompt("请复制完整内测链接",href);
+          }),
+          button("复制服务器数据路径",async()=>notice(await copyText(health.data_path)?"已复制服务器数据路径。":health.data_path)),
+          button("刷新状态",()=>load())));
+    }
     const suffix = "/p/" + mode + "/#invite=" + encodeURIComponent(settings.invite);
     const share = base && settings.recruiting && !pilotOnly ? base + suffix : null;
     const local = settings.recruiting && !pilotOnly ? net.local_url + suffix : null;
@@ -292,7 +392,7 @@
   function overviewPage() {
     const info = overview;
     if (!info) return card(empty("正在读取运行状态。"));
-    if (info.pilot) return PilotAdmin.overview(info,inviteCard(),url,imgState,()=>load());
+    if (info.pilot) return PilotAdmin.overview(info,inviteCard(),url,imgState,()=>load(),settings.quota);
     const metrics = el("div", {class: "metric-grid"},
       [[info.enrolled, "已报名"], [info.assigned, "完成主实验分组"], [info.completed, "两项文字任务均完成"], [info.withdrawn, "退出"]]
         .map(([value, label]) => el("section", {class: "card metric"},
@@ -441,6 +541,15 @@
   }
 
   function protocolPage() {
+    if (formalCohort) {
+      const brief = config.main_briefs[0];
+      return el("div",{class:"stack"},inviteCard(),card(title(config.label,"首批正式材料已冻结。"),
+        p("G1 先选起点后看图，G2 先看图后选起点。首图查看 20 秒。当前 G1 上限为 "+settings.quota.limits.G1+" 人，G2 为 "+settings.quota.limits.G2+" 人。"),
+        p(config.consent, "readable"), el("h3",{},brief.title),p(brief.brief,"readable"),
+        el("h3",{},"AI建议"),p(brief.advice,"readable")),
+        ...[["前测",config.pre],["创作回顾",config.post]].map(([name,items])=>card(title(name),
+          table(["题号","题项"],items.map(q=>[q.id,q.text])))));
+    }
     const confirmed = el("input", {type: "checkbox"});
     const adults = el("input", {type: "checkbox", checked: config.adult_only !== false});
     adults.addEventListener("change", () => {
@@ -496,7 +605,7 @@
       p("新参与者使用当前版本。已报名参与者保留其报名时的方案和材料。", "hint"),
       p(settings.image_provider ? "本次运行的图像插件：" + settings.image_provider : "当前未接入图像插件，文字任务可完整运行。", "hint"),
       row(button(settings.recruiting ? "暂停新报名" : "开放新报名", toggle, "primary", {disabled: !settings.active}),
-        button("更换通用邀请口令", rotate))),
+        !Creative.mount && button("更换通用邀请口令", rotate))),
       el("nav", {class: "protocol-tabs button-row", "aria-label": "方案设计区域"},
         [["overview", "流程总览"], ["preview", "定向预览"], ["edit", "流程编辑"], ["materials", "材料设置"], ["review", "检查与发布"]].map(([id, name]) =>
           button(name, () => { if (busy || draftPending || editingInput) return; protocolSection = id; render(); },
@@ -550,7 +659,7 @@
       el("div", {class: "card-heading"}, title(info.participant_code || info.id,
         "方案 " + info.version_code + " · " + localTime(info.updated_at)),
         button("收起详情", () => { selectedPerson = null; render(); })),
-      row(button("打开参与者文件夹", () => transact(() => api(root + "folder", {mode, id: info.id}),
+      row(!Creative.mount && button("打开参与者文件夹", () => transact(() => api(root + "folder", {mode, id: info.id}),
         "已请求打开参与者文件夹。", false)),
       button("恢复任务", () => recoverPerson(bundle), "primary", {disabled: !bundle.recovery?.allowed}),
       button("查看/复制继续链接", () => transact(() => api(url("person/" + info.id + "/continue-link"), {}),
@@ -588,7 +697,7 @@
 
   function peoplePage() {
     const people = overview?.participants || [];
-    const search = el("input", {type: "search", placeholder: "参与编号，如 S0-V0001-P000001，也可查原编号", autocomplete: "off"});
+    const search = el("input", {type: "search", placeholder: "参与编号，如 S0-V01-P001，也可查原编号", autocomplete: "off"});
     search.value = filter.text;
     const list = el("div", {class: "stack"});
     const renderList = () => {
@@ -615,7 +724,7 @@
         button("下一页", () => { listPosition++; renderList(); }, "secondary", {disabled: listPosition >= pages - 1})));
     };
     const phases = new Map(people.map((item) => [item.phase, item.phase_name]));
-    const group = select([["", "全部组别"], ["unassigned", "待分组"], ...(overview.pilot ? ["G0","G1","G2"].map(g=>[g,g]) : [1,2,3,4].map(n=>[String(n),"G"+n]))],
+    const group = select([["", "全部组别"], ["unassigned", "待分组"], ...(overview.pilot ? (formalCohort ? ["G1","G2"] : ["G0","G1","G2"]).map(g=>[g,g]) : [1,2,3,4].map(n=>[String(n),"G"+n]))],
       filter.group, (value) => { filter.group = value; listPosition = 0; renderList(); });
     const phase = select([["", "全部阶段"], ...phases], filter.phase,
       (value) => { filter.phase = value; listPosition = 0; renderList(); });
@@ -677,7 +786,12 @@
         if (page !== key) load(() => { page = key; });
       },
     }, name)));
-    const scope = select(Object.entries(modes), mode, (value, control) => {
+    const scope = Creative.mount ? select(Object.entries(environments),Creative.mount,(value,control)=>{
+      control.value=Creative.mount;
+      if (busy || draftPending || !environments[value] || value===Creative.mount) return;
+      ++loadGeneration;
+      location.assign(value+"/research/#page="+page);
+    }) : select(Object.entries(modes), mode, (value, control) => {
       if (busy) { control.value = mode; return; }
       load(() => {
         mode = value; revision = ""; selectedPerson = null; listPosition = 0;
@@ -725,7 +839,16 @@
 
   const hash = new URLSearchParams(location.hash.slice(1));
   const initialKey = hash.get("key");
-  if (initialKey) history.replaceState(null, "", location.pathname);
+  // A private operator index may link to one batch or one anonymous row.
+  // Always load the authenticated dashboard first, including after login.
+  if (Creative.mount && ["overview", "analysis", "people", "protocol"].includes(hash.get("page"))) {
+    page = hash.get("page");
+    const batch = hash.get("revision") || "";
+    if (/^[1-9]\d{0,8}$/.test(batch)) revision = batch;
+    const alias = hash.get("alias") || "";
+    if (page === "people" && /^(?:[LQ]-S0|S1)-V\d{2,}-P\d{3,}$/.test(alias)) filter.text = alias;
+  }
+  if (initialKey || (Creative.mount && hash.has("page"))) history.replaceState(null, "", location.pathname);
   async function start() {
     try {
       if (initialKey) await api(root + "login", {key: initialKey});
@@ -736,7 +859,7 @@
     }
   }
   setInterval(() => {
-    if (page === "overview" && settings && !document.hidden && !busy && !loading) load();
+    if (page === "overview" && settings && !document.hidden && !busy && !loading && !document.querySelector("dialog[open],details[open]")) load();
   }, 10000);
   start();
 })();

@@ -4,7 +4,7 @@ import collections
 import json
 import statistics
 from .pilot_protocol import BRANCH, POST, template1221, two_stage
-from . import pilot_ratings
+from . import pilot_ratings, recruitment
 from .storage import dumps, timestamp, digest
 from .pilot_jobs import Jobs, ACTIVE
 
@@ -139,7 +139,7 @@ def overview(study, batch, people):
         two_stage=two_stage(config),
         holds=[h for h in Jobs.holds(db) if h['scope'] == 'study'],
         completed=sum(p['phase'] == 'done' for p in people),
-        cap=config['cap'],
+        cap=(recruitment.status(db,batch['id'],config)['cap'] if study.online_formal else config['cap']),
         model=gen['model'],
         demo=study.jobs.demo,
         local_live=study.local_live,
@@ -176,6 +176,14 @@ def wide(s, code):
         restart_from=s.get('restart_from'),
         restart_to=s.get('restart_to'),
     )
+    if 'allocation' in m:
+        out['allocation'] = m['allocation']
+        out['environment'] = m.get('environment', 'formal')
+        out['quota_serial'] = m.get('quota_serial',0)
+        out['G1_limit'] = m.get('limits',{}).get('G1',20)
+        out['G2_limit'] = m.get('limits',{}).get('G2',20)
+        out['consented_utc'] = s['consented']
+        out['finished_utc'] = timestamp(m['finished']) if m.get('finished') else None
     if 'test_group' in s:
         out['LocalTestSelection'] = s['test_group']
     out.update(m.get('pre', {}))
@@ -203,13 +211,13 @@ def wide(s, code):
     return out
 
 
-def report(rows, scores=None):
+def report(rows, scores=None, arms=BRANCH):
     data = [wide(json.loads(r['data']), r['participant_code']) for r in rows]
     if scores is not None:
         for rec, row in zip(data, rows):
             rec.update(scores.get(row['id'], pilot_ratings.means([])))
     groups = []
-    for group in BRANCH:
+    for group in arms:
         members = [p for p in data if p['phase'] == 'done' and p['Group'] == group]
         means = {}
         for col in (('ET1','ET2','GA_self','GR_self','E','AF','OW','O','U','PI') if scores is not None
@@ -348,7 +356,7 @@ def tables(archive, bundles, protocol, csv_bytes, variants=None):
         cols = list(dict.fromkeys(k for item in values for k in item)) or headers[name].split()
         archive.writestr(name + '.csv', csv_bytes(cols, values))
     if two:
-        archive.writestr('dictionary.txt', """预测试阶段一 · 两阶段主图创作
+        dictionary = """预测试阶段一 · 两阶段主图创作
 按 ID 关联，Group 为 G0、G1、G2。G0 不提供 AI 建议，T 留空。G1=0 先选起点，G2=1 先看图。主比较 G2−G1。LocalTestSelection 为 random 或指定组，指定调试不作随机推断。
 enrolled_release 对应登记时的冻结材料，见 protocols/ 下同名 JSON。questionnaires 逐人保留原题。X1_required_seconds 为该次首图要求的有效查看时长。请区分新旧题项与查看时长。
 I01–I03 是初始意图，H1 与 H2 是两次提交。X1 和 X2 在编号/images。ET1 含三条意图与第一份提示词，ET2 为编辑页有效秒数，扣除暂停和已记录后台时间。same2=相对载入的起点没有改写。
@@ -358,7 +366,14 @@ submitted/stored/loaded/shown/advanced 为提交、落盘、加载、可见和�
 questionnaires 对应前测5项与后测11项，E、AF、OW 各自三项取均值。GA_self 和 GR_self 为自评。未答、未发生与不适用留空。
 goal_coding 是按 case 盲编的空表，通过 coding_key 对照。按三条意图分别对 H1 和 H2 评 J（0至1）。C 只在 H2 编码，明确调整或替换为1，其余为0，漏码待补。目标实现=三项 (1-C)×max(0,J2-J1) 的均值，重构=三项 C 的均值，缺码不补0。另可记录新增目标和证据。
 content_sources 按要素比对 H1、A、H2，标记人独有、AI 独有、共享、重组和新增，另记是否沿用。G0 未展示 A，不能解释为采纳。quality 保留原始样本及核查标记。
-x2_ratings、x2_means 和 x2_scales.json 为 X2 盲评明细、均分与量表。专家先评 O 三题后评 U，另一批消费者评 PI。各题先在评审内求均，再按作品求评审均值。未评价留空。""".encode('utf-8-sig'))
+x2_ratings、x2_means 和 x2_scales.json 为 X2 盲评明细、均分与量表。专家先评 O 三题后评 U，另一批消费者评 PI。各题先在评审内求均，再按作品求评审均值。未评价留空。"""
+        if cfg['flow'].get('allocation'):
+            dictionary = ('正式实验 · 两阶段主图创作\n'
+                          '按领号顺序分配 ID。G1=0 先选起点，G2=1 先看图。recruitment.json 记录初始名额、历次调整与导出时的上限。environment 区分 formal 真实与 rehearsal 模拟。quota_serial 为领号时的调整序号，0 表示初始名额。\n'
+                          'allocation 为 random 时等概率分配，remaining 表示另一组已满。退出和未完成记录保留名额。\n'
+                          'consented_utc、finished_utc 为登记与完成时间，时间差包含暂停及生图等待。\n'
+                          + dictionary.split('\n', 2)[2].replace('no_advice / ', '').replace('G0 未展示 A，不能解释为采纳。', ''))
+        archive.writestr('dictionary.txt', dictionary.encode('utf-8-sig'))
         return
     archive.writestr(
         'dictionary.txt',

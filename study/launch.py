@@ -113,6 +113,10 @@ def serve(args, base):
         raise
 
     stop = threading.Event()
+    if fixed and args.public_admin and args.data == (base / 'data').resolve():
+        from .online import CONTROL, attach
+        if (CONTROL / 'enabled').is_file():
+            attach(participant, fixed, stop)
 
     console_request = args.data / '_system' / '.open-local-console'
     def open_console():

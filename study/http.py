@@ -2,6 +2,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import time
 from urllib.parse import urlsplit
@@ -44,18 +45,22 @@ def same_origin_json():
     return body
 
 
-def create_apps(study, network):
+def create_apps(study, network, *, dashboard_key=None, online_tester=None):
     public = Flask('creative_participant', static_folder=None)
     admin = Flask('creative_research', static_folder=None)
     research = Research(study)
-    live = study.local_live and network.get('stage_one_live') and network.get('access') == 'local'
+    formal = study.online_formal
+    online = study.online_pilot and network.get('online_mode') in ('sim', 'live', 'formal', 'rehearsal')
+    live = study.local_live and network.get('stage_one_live') and (online or network.get('access') == 'local')
     study.local_picker = bool(study.jobs.demo and network.get('stage_one_demo') and network.get('quick')
                               and network.get('access') == 'local' and study.store.root.name == 'quick-demo')
+    if online:
+        study.local_picker = not formal
     if study.local_live and not live:
         raise ValueError('实测数据只能用于本机实测入口。')
-    if live:
+    if live and not online:
         public.config['TRUSTED_HOSTS'] = ['localhost', '127.0.0.1']
-    suffix = ('_stage_one_live' if live else '_lab' if network.get('api_lab')
+    suffix = ('_formal' if formal else '_stage_one_live' if live else '_lab' if network.get('api_lab')
               else '_stage_one' if network.get('stage_one_demo') else '')
     admin_cookie = ADMIN_COOKIE + suffix
     participant_prefix = 'creative' + suffix + '_'
@@ -67,6 +72,27 @@ def create_apps(study, network):
     if admin_host:
         admin.config['TRUSTED_HOSTS'].append(admin_host)
     signer = TimestampSigner(study.store.secret, salt='creative-research-session')
+
+    dashboard_signer = (TimestampSigner(dashboard_key, salt='creative-dashboard-session')
+                 if online and dashboard_key else None)
+    ticket = TimestampSigner(dashboard_key, salt='creative-dashboard-login') if dashboard_signer else None
+    shared_cookie = 'creative_online_session'
+
+    def valid_signature(signer, value, age):
+        try:
+            return bool(signer and isinstance(value,str) and len(value)<=180 and
+                        signer.unsign(value, max_age=age)==b'operator')
+        except (BadSignature, UnicodeError):
+            return False
+
+    admission_cookie = 'creative_formal_claim'
+    admission_signer = TimestampSigner(study.store.secret, salt='formal-admission')
+
+    def browser_nonce():
+        try:
+            return admission_signer.unsign(request.cookies.get(admission_cookie, ''), max_age=180*86400).decode('ascii')
+        except BadSignature:
+            return None
 
     def request_clock():
         g.study_started = time.perf_counter()
@@ -80,11 +106,16 @@ def create_apps(study, network):
 
     @admin.before_request
     def protect_admin():
+        if formal and (request.path.startswith('/research/api/pilot/') or
+                       request.path.startswith('/research/preview/') or request.path.endswith('/previews')):
+            raise StudyError('请在独立内测入口预览。', 404)
         if request.remote_addr != '127.0.0.1':
             raise StudyError('研究后台仅在实验电脑上开放。', 403)
         if admin_host and request.host.split(':')[0].lower() == admin_host and not request.is_secure:
             raise StudyError('请通过 HTTPS 登录研究后台。', 403)
         if (request.path.startswith('/research/api/') or request.path.startswith('/research/preview/')) and request.path != '/research/api/login':
+            if valid_signature(dashboard_signer,request.cookies.get(shared_cookie),ADMIN_SESSION_SECONDS):
+                return
             supplied = request.cookies.get(admin_cookie, '')
             if admin_host:
                 try:
@@ -126,6 +157,8 @@ def create_apps(study, network):
 
     @public.before_request
     def public_scope():
+        if formal and (request.view_args or {}).get('mode', 'formal') != 'formal':
+            raise StudyError('请使用研究人员提供的正式实验链接。', 404)
         if live and (request.remote_addr != '127.0.0.1' or (request.view_args or {}).get('mode', 'pilot') != 'pilot'):
             raise StudyError('此入口仅限本机阶段一实测。', 404)
         if network.get('api_lab') and request.path!='/healthz':
@@ -186,10 +219,12 @@ def create_apps(study, network):
         personal = personal_scope(mode, invite)
         name = participant_prefix + mode + ('_i_' + personal['id'] if personal else '')
         response.set_cookie(name, token, httponly=True,
-                            secure=request.is_secure, samesite='Lax', max_age=60*60*24*30, path=f'/p/{mode}/')
+                            secure=request.is_secure, samesite='Lax', max_age=60*60*24*(180 if formal else 30), path=f'/p/{mode}/')
         return response
 
     def local_stage_one(mode):
+        if online:
+            return not formal and mode == 'pilot' and request.environ.get('creativelab.testing') is True
         demo = study.jobs.demo and network.get('stage_one_demo') and network.get('quick')
         return bool(mode == 'pilot' and (live or demo) and network.get('access') == 'local'
                     and request.remote_addr == '127.0.0.1'
@@ -258,20 +293,37 @@ def create_apps(study, network):
         token = study.access.claim(mode, invite) if personal else None
         if token:
             return session_cookie(jsonify(view=study.view(mode, token), **options), mode, token, invite)
-        return jsonify(landing=study.landing(mode, invite), **options)
+        response = jsonify(landing=study.landing(mode, invite), **options)
+        if formal and not browser_nonce():
+            signed = admission_signer.sign(secrets.token_urlsafe(32)).decode('ascii')
+            response.set_cookie(admission_cookie, signed, httponly=True, secure=True,
+                                samesite='Lax', max_age=180*86400, path='/p/formal/')
+        return response
 
     @public.post('/p/<mode>/api/local-test/join')
     def join_live(mode):
         if not (live or study.local_picker) or not local_stage_one(mode):
             raise StudyError('此入口仅限本机实测。', 404)
         body = same_origin_json()
+        if online and not body.get('test_group'):
+            raise StudyError('请选择测试组别。')
         return enroll(mode, body, test_group=body.get('test_group'))
 
     @public.post('/p/<mode>/api/join')
     def join(mode):
-        if live:
+        if live and not online:
             raise StudyError('请刷新后从本机实测入口开始。', 409)
-        return enroll(mode, same_origin_json())
+        if online and local_stage_one(mode):
+            raise StudyError('请在测试入口选择分组。', 409)
+        body = same_origin_json()
+        if online and 'test_group' in body:
+            raise StudyError('普通实验入口不接受指定分组。', 403)
+        if online and not formal:
+            raise StudyError('请从在线导航或研究后台复制完整内测链接，选择组别后开始。', 403)
+        if formal:
+            with study.store.lock:
+                return enroll(mode, body)
+        return enroll(mode, body)
 
     def enroll(mode, body, **options):
         context = request.headers.get('X-Study-Invitation')
@@ -292,6 +344,11 @@ def create_apps(study, network):
                 record = study.mode_status(study.store.db, mode)
                 if record['revision'] and study.landing(mode)['pilot']:
                     body['invite'] = record['invite']
+        if formal:
+            # Joining twice in two tabs or retrying a lost response must not consume a second slot.
+            body['nonce'] = browser_nonce()
+            if not body['nonce']:
+                raise StudyError('请允许此网站使用 Cookie，重新打开邀请链接后继续。', 409)
         pid, code, token = study.join(mode, body, **options)
         view = study.view(mode, token)
         response = jsonify(view=view, resume={'id': pid, 'code': code, 'participant_code': view['participant_code']})
@@ -311,9 +368,9 @@ def create_apps(study, network):
             raise StudyError('本次实验尚未完成。', 403)
         return send_from_directory(REWARD_DIR, 'reward-wechat.png', mimetype='image/png', conditional=False)
 
-    @public.get('/p/pilot/api/reward.png')
-    def reward_image():
-        return completion_image(study.view('pilot', participant_token('pilot')))
+    @public.get('/p/<mode>/api/reward.png')
+    def reward_image(mode):
+        return completion_image(study.view(mode, participant_token(mode)))
 
     @public.post('/p/<mode>/api/action')
     def action(mode):
@@ -351,6 +408,12 @@ def create_apps(study, network):
     @admin.post('/research/api/login')
     def login():
         key = same_origin_json().get('key')
+        if valid_signature(ticket,key,90):
+            response = jsonify(ok=True)
+            response.set_cookie(shared_cookie,dashboard_signer.sign(b'operator').decode('ascii'),
+                                httponly=True,secure=True,samesite='Strict',path=ADMIN_PATH,
+                                max_age=ADMIN_SESSION_SECONDS)
+            return response
         if not isinstance(key, str) or not TOKEN_FORMAT.fullmatch(key) or not hmac.compare_digest(key, study.store.admin_key):
             raise StudyError('后台访问密钥有误。', 403)
         response = jsonify(ok=True)
@@ -365,6 +428,8 @@ def create_apps(study, network):
         same_origin_json()
         response = jsonify(ok=True)
         response.delete_cookie(admin_cookie, path=ADMIN_PATH)
+        if dashboard_signer:
+            response.delete_cookie(shared_cookie, path=ADMIN_PATH, secure=True, httponly=True,samesite='Strict')
         return response
 
     @admin.get('/research/api/health')
@@ -385,6 +450,11 @@ def create_apps(study, network):
         with study.store.lock:
             revision, _ = research.select(mode, request.args.get('revision'))
             settings = study.settings(mode, include_editor=page == 'protocol')
+            if online and page in ('overview', 'protocol'):
+                from .catalog import online_entry
+                # Never add the internal tester credential to public network or health payloads.
+                settings['entry_path'] = online_entry(network['online_mode'],
+                                                       settings['invite'] if formal else online_tester)
             if page != 'protocol':
                 settings.pop('saved_draft', None)
                 settings.pop('draft', None)
@@ -401,6 +471,8 @@ def create_apps(study, network):
 
     @admin.post('/research/api/<mode>/invitations')
     def create_invitation(mode):
+        if online or formal:
+            raise StudyError('请在运行概览使用当前环境的统一入口。', 409)
         body = same_origin_json()
         return jsonify(study.access.create(mode, body.get('revision')))
 
@@ -466,7 +538,7 @@ def create_apps(study, network):
             row=Research(item).participant(mode,item.preview_meta['participant'])
             return send_from_directory(item.store.participant_path(row)/'images',filename)
 
-    @admin.post('/research/api/pilot/resolve/<ident>')
+    @admin.post('/research/api/formal/resolve/<ident>' if formal else '/research/api/pilot/resolve/<ident>')
     def pilot_resolve(ident):
         b=same_origin_json()
         return jsonify(study.jobs.resolve(ident,b.get('reason'),b.get('decision')))
@@ -475,7 +547,7 @@ def create_apps(study, network):
     def create_trial():
         return jsonify(study.jobs.trial(same_origin_json()))
 
-    @admin.post('/research/api/pilot/release-hold')
+    @admin.post('/research/api/formal/release-hold' if formal else '/research/api/pilot/release-hold')
     def release_hold():
         return jsonify(study.jobs.release(same_origin_json().get('scope')))
 

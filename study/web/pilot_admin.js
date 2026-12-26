@@ -30,13 +30,14 @@
         }
       }))));
   }
-  function overview(x,invite,url,label,refresh) {
-    const stats=[[x.enrolled+" / "+x.cap,"报名 / 名额"],[x.assigned,"已提交初始提示词"],[x.completed,"完成后测"],[x.waiting,"生图处理中"]];
-    return stack(card(div("card-heading",h(x.two_stage?"阶段一 · 两阶段文生图":"阶段一 · 三轮文生图"),text(x.demo?"本机演练 · 仅模拟图":x.enabled?"已开启真实生图":"真实生图关闭","pill")),
-      x.local_live && hint(x.two_stage?"本机实测 · 可指定组别或随机分配。每个阶段调用一次千问 3.0 标准版。后台定向预览使用模拟图。":"本机实测 · 开始页可指定分组或选择随机。L- 编号单独保存，三轮均使用千问 3.0 标准版。后台定向预览仍使用模拟图。"),
+  function overview(x,invite,url,label,refresh,quota) {
+    const stats=[[x.enrolled+" / "+x.cap,"报名 / 名额"],[x.assigned,quota?"已分组":"已提交初始提示词"],[x.completed,"完成后测"],[x.waiting,"生图处理中"]];
+    return stack(card(div("card-heading",h(x.two_stage?"阶段一 · 两阶段文生图":"阶段一 · 三轮文生图"),text(x.demo?(Creative.mount?"在线演练 · 仅模拟图":"本机演练 · 仅模拟图"):x.enabled?"已开启真实生图":"真实生图关闭","pill")),
+      quota && hint((x.demo?"正式模拟 · 独立记录，不调用千问。":"正式实验 · 真实生图。")+"领号时在 G1 和 G2 间等概率随机分配，一组满后分入另一组。退出与未完成记录仍占名额。"),
+      x.local_live && hint(Creative.mount?"内部实测 · 可指定组别或随机分配。每个阶段调用一次千问 3.0 标准版。定向预览使用模拟图。":x.two_stage?"本机实测 · 可指定组别或随机分配。每个阶段调用一次千问 3.0 标准版。后台定向预览使用模拟图。":"本机实测 · 开始页可指定分组或选择随机。L- 编号单独保存，三轮均使用千问 3.0 标准版。后台定向预览仍使用模拟图。"),
       hint("当前查看 "+x.batch.release_code+"　"+x.batch.data_directory+"　"+names[x.model]),
       div("metric-grid",stats.map(([value,title])=>div("metric",el("span",{class:"value"},value),el("span",{class:"label"},title)))),
-      table(["组别","建议介入","已分组","主动选择","保存图片","已完成"],x.groups.map(g=>[g.group,x.two_stage?({G0:"无建议",G1:"先选起点，后看首图",G2:"先看首图，后选起点"})[g.group]:g.advice?"第 "+g.advice+" 轮":"全程自主",g.assigned,g.choices,g.images,g.completed])),
+      table(["组别","建议介入","已分组","主动选择","保存图片","已完成"],x.groups.map(g=>[g.group,x.two_stage?({G0:"无建议",G1:"先选起点，后看首图",G2:"先看首图，后选起点"})[g.group]:g.advice?"第 "+g.advice+" 轮":"全程自主",quota?g.assigned+" / "+quota.limits[g.group]:g.assigned,g.choices,g.images,g.completed])),
       holds(x,url,refresh),x.enrolled>0 && links(url)),invite,
       card(h("生成与存档"),text("平均生成等待 "+(x.latency==null?"暂无记录":x.latency+" 秒")+"　·　估计占用 ¥"+x.cost.toFixed(2)+"　·　预算余额 ¥"+(x.budget-x.cost).toFixed(2)),
         hint("按方案参考单价预留。模拟图免费，真实费用以服务商账单为准。"),
@@ -79,7 +80,7 @@
     side();
     return stack(row(text(m.group||"尚未分组","pill"),text((m.round?"第 "+m.round+unit+" · ":"")+b.assignments.main_material.title)),
       two&&div("panel stack-sm",sub("首图与选择起点的顺序"),text(({advice_first:"先选起点再看图",image_first:"先看图再选起点",no_advice:"全程自主创作"})[m.order]||"尚未提交第一阶段"),
-        hint("分配方式　"+(!s.test_group || s.test_group==="random"?"随机":"本机指定 "+s.test_group)),
+        hint("分配方式　"+(m.allocation==="remaining"?"另一组已满":!s.test_group || s.test_group==="random"?"随机":(Creative.mount?"在线测试指定 ":"本机指定 ")+s.test_group)),
         hint("首图可见 "+at(first?.shown)+" · 已查看 "+(first?.visible_seconds||0).toFixed(1)+" 秒 · 完成 "+at(first?.advanced)),
         hint("建议可见 "+at(m.exposed)+" · 选择提交 "+at(m.choice?.selected))),
       row(button("文本对照",side),button("图片对照",pictures),button("创作时间线",timeline)),compare,

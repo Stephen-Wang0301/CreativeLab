@@ -1,5 +1,7 @@
 (() => {
   "use strict";
+  const mount = location.pathname.match(/^\/(sim|live|formal|rehearsal)(?:\/test)?(?=\/)/)?.[0] || "";
+  const route = path => typeof path === "string" && /^\/(?:p|assets|rate|research)\//.test(path) ? mount + path : path;
 
   function el(tag, attributes = {}, ...children) {
     const item = document.createElement(tag);
@@ -10,7 +12,7 @@
       } else if (value === true) {
         item.setAttribute(name, "");
       } else {
-        item.setAttribute(name, value);
+        item.setAttribute(name, name === "href" || name === "src" ? route(value) : value);
       }
     }
     for (const child of children.flat(Infinity)) {
@@ -34,7 +36,7 @@
       });
     }
     try {
-      const response = await fetch(path, init);
+      const response = await fetch(route(path), init);
       const result = await response.json();
       if (!response.ok) {
         throw Object.assign(new Error(result.error || "请求失败。"), {status: response.status, code: result.code});
@@ -103,5 +105,5 @@
         el("tbody", {}, rows.map((values) => el("tr", {}, values.map((value) => el("td", {}, value ?? "—")))))));
   }
 
-  window.Creative = {el, api, identifier, notice, button, field, anchor, copyText, localTime, table};
+  window.Creative = {el, api, identifier, notice, button, field, anchor, copyText, localTime, table, mount, route};
 })();

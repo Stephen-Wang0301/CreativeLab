@@ -17,7 +17,10 @@ STORES = (('Q', 8915, '.runtime/stage-one/quick-demo'), ('L', 8919, 'private/sta
 STATUS = {'done': '完成', 'withdrawn': '退出', 'restarted': '重开前存档', 'incomplete': '未完成'}
 
 
-def read_store(root, prefix, port, relative):
+def read_store(root, prefix, port, relative, *, mode='pilot'):
+    if mode not in ('pilot','formal'):
+        raise ValueError('未知实验类型')
+    stage = 1 if mode == 'formal' else 0
     system = '模拟' if prefix == 'Q' else '真实'
     base = Path(relative)
     database = root / base / '_system/study.sqlite3'
@@ -27,10 +30,10 @@ def read_store(root, prefix, port, relative):
     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
-        current, recruiting = db.execute("SELECT revision,recruiting FROM modes WHERE id='pilot'").fetchone()
-        for rev, number in db.execute("SELECT id,version_no FROM revisions WHERE mode='pilot' ORDER BY version_no DESC"):
-            code = f'0.{number}'
-            folder = base / 'batches' / 'pilot' / ('v' + code)
+        current, recruiting = db.execute("SELECT revision,recruiting FROM modes WHERE id=?", (mode,)).fetchone()
+        for rev, number in db.execute("SELECT id,version_no FROM revisions WHERE mode=? ORDER BY version_no DESC", (mode,)):
+            code = f'{stage}.{number}'
+            folder = base / 'batches' / mode / ('v' + code)
             path = root / folder
             if not path.resolve().is_relative_to(root):
                 raise ValueError('批次目录超出项目范围。')
@@ -68,7 +71,7 @@ def read_store(root, prefix, port, relative):
                        json_extract(data,'$.main.group'),json_extract(data,'$.enrolled_release'),
                        json_extract(data,'$.last_release')
                 FROM participants WHERE revision=? ORDER BY participant_no''', (rev,)):
-                if not re.fullmatch(prefix + rf'-S0-V{number:04d}-P\d{{6,}}', alias):
+                if not re.fullmatch((prefix + '-' if prefix else '') + rf'S{stage}-(?:V{number:02d}-P\d{{3,}}|V{number:04d}-P\d{{6,}})', alias):
                     raise ValueError(f'请核对 {port} v{code} 的参与编号。')
                 state = STATUS.get(phase, '暂停' if paused else '进行中')
                 people.append(dict(alias=alias, state=state, group=group if group in ('G0','G1','G2') else '—',

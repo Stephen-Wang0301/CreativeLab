@@ -197,7 +197,9 @@ class Store:
         db.execute('INSERT OR IGNORE INTO participant_sequences VALUES (?,0)', (revision,))
         db.execute('UPDATE participant_sequences SET last_no=last_no+1 WHERE revision=?', (revision,))
         number = db.execute('SELECT last_no FROM participant_sequences WHERE revision=?', (revision,)).fetchone()[0]
-        return number, participant_code(record['mode'], record['version_no'], number, self.root.name == 'quick-demo')
+        return number, participant_code(record['mode'], record['version_no'], number,
+                                        self.root.name == 'quick-demo',
+                                        compact=record['protocol'].get('schema') == 'creative-2s-v1')
 
     def preserve_legacy_images(self):
         """Copy images to the new archive; keep original folders as migration evidence."""

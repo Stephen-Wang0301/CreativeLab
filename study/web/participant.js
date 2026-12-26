@@ -5,11 +5,33 @@
   const idNode = document.getElementById("participant-id");
   const exitButton = document.getElementById("exit");
   const pauseButton = document.getElementById("pause");
-  const endpoint = location.pathname + "api/";
-  const previewMatch = /^\/research\/preview\/(pilot|formal)\/([a-f0-9]{32})\/$/.exec(location.pathname);
-  const mode = previewMatch ? previewMatch[1] : location.pathname.split("/")[2];
-  const storageMode = mode + (previewMatch ? "_preview_" + previewMatch[2] : "");
+  const environment = window.Creative.mount || "";
+  const landingPath = !!environment && location.pathname === environment + "/";
+  const internal = landingPath && ["/sim", "/live"].includes(environment);
   const hash = new URLSearchParams(location.hash.slice(1));
+  // Preserve old testing and invitation session namespaces. Legacy regular links
+  // can resume a known attempt, but can no longer create ungrouped test records.
+  let rememberedTest = false;
+  if (internal && !hash.has("invite")) {
+    try { rememberedTest = !!sessionStorage.getItem("test_access_" + environment + "/test"); } catch {}
+  }
+  const testing = internal && (hash.has("test") || rememberedTest);
+  const mount = testing ? environment + "/test" : environment;
+  const relativePath = landingPath ? (internal ? "/p/pilot/" : "/p/formal/") : location.pathname.slice(mount.length);
+  const endpoint = mount + relativePath + "api/";
+  const previewMatch = /^\/research\/preview\/(pilot|formal)\/([a-f0-9]{32})\/$/.exec(relativePath);
+  const mode = previewMatch ? previewMatch[1] : relativePath.split("/")[2];
+  const formalCohort = ["/formal","/rehearsal"].includes(mount) && mode === "formal" && !previewMatch;
+  const storageMode = mount + mode + (previewMatch ? "_preview_" + previewMatch[2] : "");
+  let testAccess = "";
+  if (mount.endsWith("/test")) {
+    testAccess = hash.get("test") || "";
+    try {
+      if (testAccess) sessionStorage.setItem("test_access_" + mount, testAccess);
+      else testAccess = sessionStorage.getItem("test_access_" + mount) || "";
+    } catch {}
+    if (hash.has("test")) history.replaceState(null, "", location.pathname);
+  }
   let activeInvite = hash.get("invite") || "";
   try {
     activeInvite ||= sessionStorage.getItem("invite_" + storageMode) || "";
@@ -33,7 +55,8 @@
     cached("join", joinNonce);
   }
   const api = (path, body, options = {}) => requestApi(path, body,
-    {...options, headers: {...(options.headers || {}), ...(activeInvite ? {"X-Study-Invitation": activeInvite} : {})}});
+    {...options, headers: {...(options.headers || {}), ...(testAccess ? {"X-Study-Test": testAccess} : {}),
+      ...(activeInvite ? {"X-Study-Invitation": activeInvite} : {})}});
   const terminal = new Set(["done", "incomplete", "withdrawn", "restarted"]);
   let state = null;
   let localStageOne = false;
@@ -104,12 +127,12 @@
       const banner = document.getElementById("preview-banner");
       banner.hidden = false;
       const group = view.requested_group === "random" ? (view.test_group ? "随机分组 · " + view.test_group : "随机分组") : "指定 " + view.requested_group;
-      banner.textContent = "本机实测 · " + group + " · 千问 3.0 标准版 · 真实生图，按次计费";
+      banner.textContent = (mount ? "在线实测 · " : "本机实测 · ") + group + " · 千问 3.0 标准版 · 真实生图，按次计费";
     }
-    if (view.pilot && view.demo && !view.preview) {
+    if (view.pilot && view.demo && !view.preview && !formalCohort) {
       const banner = document.getElementById("preview-banner");
       banner.hidden = false;
-      banner.textContent = "本机演练 · 模拟图片 · 数据独立保存" + (view.requested_group ?
+      banner.textContent = (mount ? "在线演练" : "本机演练") + " · 模拟图片 · 数据独立保存" + (view.requested_group ?
         " · " + (view.requested_group === "random" ? "随机分组 " + (view.test_group||"") : "指定 " + view.requested_group) : "");
     }
     if (view.pilot && lastRead===0 && !view.pause && !terminal.has(view.phase) && view.hidden!==document.hidden) {
@@ -317,7 +340,10 @@
   }
 
   function currentLink(token = activeInvite) {
-    return location.origin + location.pathname + (token ? "#invite=" + encodeURIComponent(token) : "");
+    const params = new URLSearchParams();
+    if (testAccess) params.set("test", testAccess);
+    if (token) params.set("invite", token);
+    return location.origin + location.pathname + (params.size ? "#" + params : "");
   }
 
   function pauseMenu() {
@@ -335,7 +361,7 @@
       }), saved && p("", "copy-status hint")),
     [button("继续实验", () => control("continue"), "primary"),
       button("存档并退出", () => control("archive_exit")),
-      button("我要从头开始", () => control("restart_prepare"), "danger", {disabled: !state.restart_allowed})],
+      !formalCohort && button("我要从头开始", () => control("restart_prepare"), "danger", {disabled: !state.restart_allowed})],
     saved ? "进度已存档，可关闭页面" : "实验已暂停");
   }
 
@@ -644,7 +670,7 @@
         localStageOne && state.pilot && (state.demo || state.local_live) && !state.preview && ["done","withdrawn"].includes(state.phase)
           ? el("div", {class:"stack-sm"}, row(button("再测一次（新编号）", repeatDemo, "primary")),
             p("本次记录将保留。领取新编号前可以重新选择分组。", "hint"))
-          : p("如需重新做一次，请向研究人员索取新的个人邀请链接；同一份邀请始终对应同一条记录。", "hint"))];
+          : formalCohort ? null : p("如需重新做一次，请向研究人员索取新的个人邀请链接；同一份邀请始终对应同一条记录。", "hint"))];
     } else if (state.pilot) {
       nodes = state.pause ? [] : window.PilotPage.create(state, {
         act, endpoint, refresh, stageRequest,
@@ -723,19 +749,24 @@
         el("label", {}, el("input", {type:"radio", name:"test_group", value, required:true, checked:value===(localLive?"G2":"random")}),
           el("strong", {}, value==="random" ? "随机" : value),
           el("span", {}, value==="random" ? "等比例分配" : description)))),
-      p(!localLive ? "本机演练使用模拟图片，可指定分组或随机分配。" : two ?
+      p(!localLive ? (mount ? "在线演练使用模拟图片，可指定分组或随机分配。" : "本机演练使用模拟图片，可指定分组或随机分配。") : two ?
         "两个阶段各生成 1 张图。点击提交后会调用千问 3.0 标准版，按实际调用计费。" :
         "每轮生成 1 张图片，三轮共 3 张，按实际调用计费。", "hint"));
   }
 
   function landing(view) {
+    const twoStage = view.pilot && view.two_stage;
+    const consentCopy = twoStage && view.consent === "本研究关注数字创作体验。你将填写基本情况，写下三条意图，分两个阶段创作两张图片，最后回顾创作体验。平台以匿名编号保存文字、操作时间、选择、图片与问卷。最终作品将由其他人独立评价。真实生图时，提示词将发送给外部图像服务，请勿填写个人信息。参与自愿，可暂停或退出。"
+      ? "实验平台以匿名编号保存文字、操作时间、选择、图片与问卷。\n\n生成图片时，提示词将发送给外部文生图大语言模型，请勿填写个人信息。\n\n自愿参与，如不想继续参加可以直接退出。"
+      : view.consent;
     const key = el("input", {name: "invite", required: true, maxlength: 96, autocomplete: "off", spellcheck: "false"});
     key.value = activeInvite;
     if (view.reserved_code || (view.pilot && (activeInvite || localStageOne))) key.type = "hidden";
     const consent = el("input", {type: "checkbox", name: "consent", required: true});
     const adult = el("input", {type: "checkbox", name: "adult", required: true});
     const form = el("form", {class: "stack"}, localPicker && liveGroupOptions(view.two_stage), el("h2", {}, "开始前请确认"),
-      p(view.consent || "请使用研究人员发送的邀请链接。", "readable subtle"),
+      formalCohort && !twoStage && p("每人限参与一次。领取编号后，请使用当前浏览器继续实验，并保存好恢复码。", "hint"),
+      p(consentCopy || "请使用研究人员发送的邀请链接。", "readable subtle"),
       view.adult_only && el("label", {class: "choice"}, adult, "我已满 18 周岁。"),
       el("label", {class: "choice"}, consent, "我已阅读知情说明，自愿参与这项研究。"),
       view.reserved_code ? el("div", {class: "panel stack-sm"},
@@ -762,7 +793,9 @@
         }
         const data = {invite:key.value.trim(), nonce:joinNonce, consent:consent.checked, adult:adult.checked};
         if (localPicker) data.test_group = form.elements.test_group.value;
-        const answer = await api(endpoint + (localPicker ? "local-test/join" : "join"), data);
+        const submitEntry = () => api(endpoint + (localPicker ? "local-test/join" : "join"), data);
+        const answer = formalCohort && navigator.locks ?
+          await navigator.locks.request("creative-formal-entry"+mount, submitEntry) : await submitEntry();
         applyState(answer.view, true);
         if (answer.resume) saveCredentials(answer.resume);
       } catch (error) {
@@ -772,7 +805,7 @@
         busyLanding = false;
       }
     });
-    const resumeId = el("input", {name: "id", maxlength: 64, required: true, autocomplete: "off", placeholder: "S0-V0001-P000001 或原 P-… 编号"});
+    const resumeId = el("input", {name: "id", maxlength: 64, required: true, autocomplete: "off", placeholder: formalCohort ? "S1-V01-P001" : "S0-V01-P001 或原 P-… 编号"});
     const resumeCode = el("input", {name: "code", maxlength: 24, required: true, autocomplete: "off"});
     const resume = el("form", {class: "stack-sm"}, field("参与者编号", resumeId), field("恢复码", resumeCode),
       row(el("button", {type: "submit", class: "button secondary"}, "恢复进度")));
@@ -787,21 +820,32 @@
       } finally { busyLanding = false; }
     });
     const side = card("brief", el("h2", {}, view.pilot ? "你的创作流程" : "你将完成两项创意任务"),
-      view.pilot ? el("ol", {}, (view.two_stage ? ["阅读任务，写下三条意图和第一份提示词", "完成两个阶段的创作，每阶段生成一张图", "查看最终作品，回顾创作体验"] : ["阅读任务，写下初始提示词", "连续创作三轮，每轮生成一张图", "回顾创作体验"]).map(x=>el("li",{},x))) :
+      view.pilot ? el("ol", {}, (view.two_stage ? [
+        "阅读实验任务，写下三条创作意图和提示词初稿。",
+        "阅读AI建议的提示词，选择编辑提示词的起点，完成提示词修订。",
+        "提交提示词初稿、以及第2次修订后的提示词后均会生成一张图片。",
+        "浏览最终创意作品，填写创作体验问卷。"
+      ] : ["阅读任务，写下初始提示词", "连续创作三轮，每轮生成一张图", "回顾创作体验"]).map(x=>el("li",{},x))) :
       el("ol", {}, el("li", {}, "构思并编辑一份视觉方案。"), el("li", {}, "根据新简报写下两条构思和最终提案。")),
-      p("请预留约 20 分钟，准备连续完成。已保存的内容可通过匿名编号和恢复码找回。", "subtle"),
+      twoStage ? p("请预留约20分钟时间连续完成本实验。", "subtle") :
+        p("请预留约 20 分钟，准备连续完成。已保存的内容可通过匿名编号和恢复码找回。", "subtle"),
+      twoStage && p("实验中如需暂停请点击右上方按钮，已保存的内容可通过匿名编号和恢复码在下方找回。", "subtle"),
       el("details", {class: "panel"}, el("summary", {}, "我已有编号，恢复进度"), resume),
       view.contact && p(view.contact, "hint readable"));
     workspace.replaceChildren(
       el("div", {class: "section-top"}, el("div", {class: "stack-sm"}, label(mode === "pilot" ? "研究预试" : "研究邀请"),
-        heading(view.title, localLive ? "本机实测 · 千问 3.0 标准版 · 真实生图" :
+        heading(view.title, formalCohort ? "用文字创作一张商品主图。" : mount && view.pilot ? (view.demo ? "在线演练 · 使用模拟图片" : "在线实测 · 千问 3.0 标准版 · 真实生图") : localLive ? "本机实测 · 千问 3.0 标准版 · 真实生图" :
           view.pilot ? (view.demo ? "本机演练 · 使用模拟图片" : "用文字创作一张商品主图。") : "请根据页面提示，完成两项简短的视觉创意活动。"),
         view.version_code && p("实验版本 " + (view.release_code || view.version_code), "mono subtle"),
         localSwitch && p(localSwitch.previous_id ?
           "旧版测试 " + localSwitch.participant_code + " 的记录已保留。报名后将使用新编号。" :
           "上次的旧版预约尚未使用。本次可直接报名当前版本。", "hint"))),
-      el("div", {class: "two-columns"}, view.open ? card("intro", form) :
-        card("", el("h2", {}, "当前未开放新报名"), p("已有参与者可使用恢复码继续。", "lede")), side));
+      el("div", {class: "two-columns"}, internal && !localPicker ?
+        card("", el("h2", {}, "请使用完整内测链接"), p("请从在线导航或研究后台打开对应的内测入口。已有编号可使用恢复码继续。","lede")) :
+        view.open && formalCohort && !activeInvite ?
+        card("", el("h2", {}, "请使用完整邀请链接"), p("请从研究人员发来的链接进入。已有编号可直接恢复进度。", "lede")) :
+        view.open ? card("intro", form) :
+        card("", el("h2", {}, view.full ? "本次实验名额已满" : "当前未开放新报名"), p("已有参与者可使用恢复码继续。", "lede")), side));
   }
 
   exitButton.addEventListener("click", () => {
@@ -841,8 +885,10 @@
 
   async function initialize(continuePrevious = false) {
     try {
-      const answer = await api(endpoint + "entry", {invite: activeInvite,
+      const enter = () => api(endpoint + "entry", {invite: activeInvite,
         from_tab: !hash.has("invite") && !!activeInvite, continue_previous: continuePrevious === true});
+      const answer = formalCohort && navigator.locks ?
+        await navigator.locks.request("creative-formal-entry"+mount, enter) : await enter();
       localStageOne = !!answer.local_stage_one && !previewMatch && mode === "pilot";
       localLive = localStageOne && !!answer.local_live;
       localPicker = localLive || (localStageOne && !!answer.local_picker && !!answer.landing?.two_stage);
@@ -865,5 +911,17 @@
         row(button("重新连接", initialize, "primary"))));
     }
   }
+  if (landingPath) window.addEventListener("hashchange", () => {
+    const incoming = new URLSearchParams(location.hash.slice(1));
+    if (!incoming.has("invite") && !incoming.has("test")) return;
+    // A newly pasted link can change only the fragment. Read it as a new entry
+    // without ever interrupting an attempt or a pending enrollment.
+    if (!state && !busyLanding) {
+      location.reload();
+      return;
+    }
+    history.replaceState(null, "", location.pathname);
+    notice("当前记录已保留。如需打开另一条链接，请使用新标签页。");
+  });
   initialize();
 })();

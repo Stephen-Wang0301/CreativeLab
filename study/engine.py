@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from .config import GROUPS, create_initial, validate
+from . import recruitment
 from .catalog import version_info, release_info, FEATURE_VERSION
 from .flow import flow_for, phase_rules, recovery_rules, recovery_availability, timing_order, timing_semantic, describe, differences, editor_schema
 from .access import Invitations
@@ -35,7 +36,7 @@ TERMINAL = {'done', 'withdrawn', 'incomplete', 'restarted'}
 MODES = {'pilot': '预试', 'formal': '正式'}
 TOKEN_FORMAT = re.compile(r'^[A-Za-z0-9_-]{16,96}$')
 PID_FORMAT = re.compile(r'^P-[A-F0-9]{16}$')
-PARTICIPANT_CODE_FORMAT = re.compile(r'^(?:[QL]-)?S[01]-V[0-9]{4,}-P[0-9]{6,}$')
+PARTICIPANT_CODE_FORMAT = re.compile(r'^(?:[QL]-)?S[01]-V[0-9]{2,}-P[0-9]{3,}$')
 
 
 def read_text(body, key, maximum):
@@ -75,6 +76,8 @@ class Study:
     def __init__(self, store, quick=False, image_name='', provider=None, clock=time.time):
         self.store = store
         self.local_picker = False
+        self.online_pilot = False
+        self.online_formal = False
         self.local_live = isinstance(store, LiveTestStore)
         if self.local_live and (quick or provider or hasattr(self, 'preview_meta') or store.root.name == 'quick-demo'):
             raise ValueError('本机真实生图与演练、预览数据须分开。')
@@ -135,6 +138,9 @@ class Study:
                     'editor_version': saved_draft['token'] if saved_draft else str(record['revision'] or 0),
                     'draft': create_initial(), 'revisions': revisions, 'image_provider': self.image_name,
                     'next_version': release_info(version_info(mode, max((r['version_no'] for r in revisions), default=0)+1), FEATURE_VERSION)['release_code']}
+            if self.online_formal and active:
+                result['quota'] = recruitment.status(db, active['id'], active['protocol'], history=True)
+                result['full'] = result['quota']['full']
             if include_editor:
                 config = result['saved_draft'] or (active['protocol'] if active else result['draft'])
                 if mode == 'pilot':
@@ -149,7 +155,7 @@ class Study:
 
     def inspect_protocol(self, config, previous=None):
         if pilot_protocol.is_pilot(config):
-            return pilot_protocol.inspect(config,previous)
+            return pilot_protocol.inspect(config,previous,formal=self.online_formal)
         if pilot_protocol.is_pilot(previous):
             previous = None
         errors, warnings = [], []
@@ -178,6 +184,10 @@ class Study:
 
     def change_settings(self, mode, body):
         op = body.get('op')
+        if op == 'quota':
+            return recruitment.update(self, mode, body)
+        if self.online_formal and (mode != 'formal' or op != 'recruiting'):
+            raise StudyError('首批正式材料已冻结，可调整分组名额和招募状态。', 409)
         if op in ('save_draft', 'revision'):
             try:
                 config = validate(body.get('protocol'), allow_incomplete=op == 'save_draft')
@@ -253,7 +263,9 @@ class Study:
                 return {'mode': mode, 'open': False, 'title': '人智协作与数字创意实验'}
             version = self.store.revision(db, personal['revision'] if personal else record['revision'])
             protocol = version['protocol']
-            return {'mode': mode, 'open': bool(record['recruiting']) and (not personal or personal['revision'] == record['revision']), 'title': protocol['title'],
+            full = self.online_formal and recruitment.status(db,record['revision'],protocol)['full']
+            return {'mode': mode, 'open': bool(record['recruiting']) and not full and (not personal or personal['revision'] == record['revision']), 'title': protocol['title'],
+                    'full': full,
                     'consent': protocol['consent'], 'contact': protocol['contact'],
                     'pilot': pilot_protocol.is_pilot(protocol), 'demo': self.jobs.demo,
                     'two_stage': pilot_protocol.two_stage(protocol),
@@ -262,7 +274,10 @@ class Study:
                     'reserved_code': personal['participant_code'] if personal else None}
 
     def join(self, mode, body, *, test_group=None):
-        if self.local_live or self.local_picker and test_group is not None:
+        if self.online_formal and (mode != 'formal' or test_group is not None or
+                                   any(k in body for k in ('test_group','group','condition','T'))):
+            raise StudyError('此实验由服务器自动分组。', 403)
+        if (self.local_live and not self.online_pilot) or (self.local_picker and test_group is not None):
             if mode != 'pilot' or test_group not in ('random', *pilot_protocol.BRANCH):
                 raise StudyError('请在本机实测入口选择分组。')
         elif test_group is not None:
@@ -298,7 +313,8 @@ class Study:
                 if protocol['adult_only'] and body.get('adult') is not True:
                     raise StudyError('请确认已满足年龄条件。')
                 count = db.execute('SELECT COUNT(*) FROM participants WHERE mode=? AND revision=?', (mode, revision)).fetchone()[0]
-                if count >= protocol['cap']:
+                quota = recruitment.status(db,revision,protocol) if self.online_formal else None
+                if count >= (quota['cap'] if quota else protocol['cap']):
                     raise StudyError('当前招募名额已满。', 409)
                 brief = self.draw(db, [revision, 'main_brief'], [x['id'] for x in protocol['main_briefs']])
                 pid = 'P-' + secrets.token_hex(8).upper()
@@ -316,9 +332,21 @@ class Study:
                     state.update(phase='pre',started=now,pilot=True)
                     if pilot_protocol.two_stage(protocol):
                         state['two_stage'] = True
+                        if self.online_formal:
+                            # The writer transaction covers both the draw and the new serial.
+                            limits, used = quota['limits'], quota['used']
+                            available = [g for g in limits if used.get(g, 0) < limits[g]]
+                            if not available or set(used) - set(limits):
+                                raise StudyError('当前没有可分配的名额。', 409)
+                            group = secrets.choice(available)
+                            state['main'].update(group=group, order=protocol['flow']['order'][group],
+                                                 quota_serial=quota['serial'], limits=limits,
+                                                 environment='rehearsal' if self.jobs.demo else 'formal',
+                                                 allocation='random' if len(available)>1 else 'remaining')
                         if protocol['flow'].get('retain_first'):
                             state['retain_first'] = True
-                    if self.local_live or self.local_picker and state.get('two_stage'):
+                    if (self.local_live or self.local_picker and state.get('two_stage')) and (
+                            not self.online_pilot or test_group is not None):
                         state['test_group'] = test_group or 'random'
                 state['enrolled_release'] = state['last_release'] = self.store.release(db, revision)['release_code']
                 if personal:
@@ -332,6 +360,10 @@ class Study:
                            (pid, mode, revision, now, now, digest(token), digest(recovery),
                             nonce_hash, secrets.token_hex(16), dumps(state), participant_no, participant_code))
                 self.store.event(db, pid, now, state['phase'], 'consented', revision=revision, brief=brief)
+                if self.online_formal:
+                    self.store.event(db, pid, now, 'pre', 'group_allocated', group=group, task=brief,
+                                     method=state['main']['allocation'], counts_before=used,
+                                     limits=limits, quota_serial=quota['serial'])
                 if personal:
                     db.execute('UPDATE invitations SET participant=? WHERE id=? AND participant IS NULL', (pid, personal['id']))
         self.store.sync(pid)

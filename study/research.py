@@ -14,7 +14,7 @@ from .engine import PHASE_NAMES, StudyError, find
 from .storage import digest, dumps, timestamp
 from .pilot_protocol import is_pilot, two_stage
 from . import pilot_ratings
-from . import pilot_data
+from . import pilot_data, recruitment
 
 
 QUALITY = '1 = 很低；4 = 中等；7 = 很高。原创性和实用性分别判断。'
@@ -366,7 +366,8 @@ class Research:
             with self.store.lock:
                 rows = self.select(mode, revision)[1]
                 if two_stage(self.store.revision(self.store.db, revision)['protocol']):
-                    result = pilot_data.report(rows, pilot_ratings.by_participant(self.store.db, revision))
+                    arms = self.store.revision(self.store.db,revision)['protocol']['flow']['advice_round']
+                    result = pilot_data.report(rows, pilot_ratings.by_participant(self.store.db, revision), arms)
                     result['ratings'] = pilot_ratings.dashboard(self.study, revision)
                     return result
                 return pilot_data.report(rows)
@@ -428,11 +429,15 @@ class Research:
             bundles = [(row, self.store.export(db, row)) for row in rows]
             protocol = self.store.revision(db, revision)
             enrolled = {bundle['progress']['enrolled_release'] for _, bundle in bundles}
+            quota = (recruitment.status(db,revision,protocol['protocol'],history=True)
+                     if self.study.online_formal else None)
             variants = {release: self.store.revision(db, revision, release) for release in enrolled}
         stream = file_archive()
         try:
             with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('protocol.json', dumps(protocol, pretty=True))
+                if quota:
+                    archive.writestr('recruitment.json',dumps(quota,pretty=True))
                 if two_stage(protocol['protocol']):
                     for release, frozen in sorted(variants.items()):
                         archive.writestr(f'protocols/{release}.json', dumps(frozen, pretty=True))

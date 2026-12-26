@@ -104,7 +104,7 @@ def view(study, result, s, protocol):
             labels=protocol['flow']['choice_labels'],
         )
     if phase == 'generate':
-        if study.local_live and s['image']['status'] == 'queued':
+        if (study.local_live or study.online_formal) and s['image']['status'] == 'queued':
             result['service_hold'] = next((h['reason'] for h in study.jobs.holds(study.store.db)
                                            if h['scope'] == 'study'), None)
         result.update(
@@ -237,9 +237,9 @@ def handle(study, db, row, s, protocol, body, now):
             move('initial')
         elif phase == 'initial':
             requested = s.get('test_group', 'random')
-            group = requested if requested != 'random' else study.draw(
+            group = m.get('group') or (requested if requested != 'random' else study.draw(
                 db, [row['revision'], 'pilot_T', m['brief']], list(protocol['flow']['advice_round'])
-            )
+            ))
             m.update(
                 I0=[work[k] for k in ('i1', 'i2', 'i3')],
                 **{'H1' if two else 'H0': work['prompt']},
@@ -252,8 +252,9 @@ def handle(study, db, row, s, protocol, body, now):
                 post_times={},
             )
             event('initial_frozen', version=s['work_version'])
-            event('group_allocated', group=group, task=m['brief'],
-                  **({'requested_group': requested} if 'test_group' in s else {}))
+            if 'allocation' not in m:
+                event('group_allocated', group=group, task=m['brief'],
+                      **({'requested_group': requested} if 'test_group' in s else {}))
             if not two:
                 begin(1, m['H0'])
                 return

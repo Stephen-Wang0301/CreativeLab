@@ -176,6 +176,9 @@ def main():
         raise SystemExit('--stage-one 只用于 --local-only --quick 演练。')
     if args.quick and not args.install_004:
         args.data = args.data / 'quick-demo'
+    if args.public_admin and (BASE / 'private/online/enabled').is_file():
+        from study.host_storage import data_root
+        data_root(BASE)
     args.data = args.data.expanduser().resolve()
     try:
         configure_logging()

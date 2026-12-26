@@ -136,7 +136,7 @@ def helper(config, action, argument=None):
     # Helpers live outside the running code, so a failed release cannot replace the recovery tool.
     control = config['root'] + '/.runtime/control'
     remote(config, 'mkdir -p ' + shlex.quote(control) + ' && chmod 700 ' + shlex.quote(control))
-    for name in ('server_release.py', 'version_policy.py'):
+    for name in ('server_release.py', 'version_policy.py', 'backup.py'):
         transfer(config, BASE / 'deployment' / name, control + '/' + name)
     command = [config['root'] + '/.venv/bin/python', control + '/server_release.py',
                '--root', config['root'], '--service', config['service'], action]
@@ -220,7 +220,7 @@ def download_backup(config):
     command = shlex.join([config['root'] + '/.venv/bin/python', config['root'] + '/deployment/backup.py'])
     result = json.loads(remote(config, command))
     path = PurePosixPath(result['archive'])
-    if str(path.parent) != config['root'] + '/backups' or not re.fullmatch(r'creative-study-[0-9-]+\.tar\.gz', path.name):
+    if str(path.parent) not in (config['root'] + '/backups', '/mnt/data/CreativeLab/backups') or not re.fullmatch(r'creative-study-[0-9-]+\.tar\.gz', path.name):
         raise RuntimeError('Unexpected backup path.')
     destination = BASE / 'backups' / path.name
     destination.parent.mkdir(exist_ok=True)
