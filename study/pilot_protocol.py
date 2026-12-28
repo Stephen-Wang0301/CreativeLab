@@ -103,14 +103,21 @@ def two_stage(config):
     return isinstance(config, dict) and config.get('schema') == TWO
 
 
+def coffee_brand(brief):
+    """Use the current name on copies of the coffee material, including frozen local templates."""
+    if brief.get('id') != 'coffee' or '一豆里' not in brief['title']:
+        return brief
+    return {**brief, **{k: brief[k].replace('一豆里', '拾豆里') for k in ('title', 'brief', 'advice')}}
+
+
 def template1221():
     cfg = template()
     cfg.update(schema=TWO, label='阶段一 · 咖啡豆主图 · 两阶段',
                consent='本研究关注数字创作体验。你将填写基本情况，写下三条意图，分两个阶段创作两张图片，最后回顾创作体验。平台以匿名编号保存文字、操作时间、选择、图片与问卷。最终作品将由其他人独立评价。真实生图时，提示词将发送给外部图像服务，请勿填写个人信息。参与自愿，可暂停或退出。')
     cfg['instructions'].update(draft='写下第一阶段的完整提示词', edit='可以修改或沿用当前文字。确认后生成最终图片。')
-    cfg['main_briefs'] = [dict(id='coffee', title='「一豆里」咖啡豆',
-        brief='请为「一豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋 200 克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，让他们对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。',
-        advice='方形电商主图，写实商品摄影。暖米色背景前，一袋墨绿色哑光咖啡豆包装立在画面右侧，袋面有细腻的金色咖啡枝叶图案。左前方放一只透明矮杯，深棕色咖啡表面覆着一层细密的金色泡沫，杯旁散放几颗油亮的咖啡豆。柔和的侧光勾出包装轮廓，浅色台面上留下自然的投影。画面左上方以醒目的深绿色粗体字写着「一豆里咖啡豆」，下方用稍小的字体标注「醇香满杯」，并配有简洁的「200克」规格标签。')]
+    cfg['main_briefs'] = [dict(id='coffee', title='「拾豆里」咖啡豆',
+        brief='请为「拾豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋 200 克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，让他们对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。',
+        advice='方形电商主图，写实商品摄影。暖米色背景前，一袋墨绿色哑光咖啡豆包装立在画面右侧，袋面有细腻的金色咖啡枝叶图案。左前方放一只透明矮杯，深棕色咖啡表面覆着一层细密的金色泡沫，杯旁散放几颗油亮的咖啡豆。柔和的侧光勾出包装轮廓，浅色台面上留下自然的投影。画面左上方以醒目的深绿色粗体字写着「拾豆里咖啡豆」，下方用稍小的字体标注「醇香满杯」，并配有简洁的「200克」规格标签。')]
     cfg['pre'] = [q for q in cfg['pre'] if q['id'] != 'ai']
     cfg['post'] = [q for q in cfg['post'] if q['page'] < 3]
     statements = {
@@ -166,7 +173,11 @@ def validate_pilot(config, draft=False, *, formal=False):
 
     keys(config, base)
     if formal:
-        check(two and dumps(config) == dumps(base), '请核对首批正式实验的冻结设置。')
+        # Existing formal databases can still contain the original coffee brand.
+        original = copy.deepcopy(base)
+        for field in ('title', 'brief', 'advice'):
+            original['main_briefs'][0][field] = original['main_briefs'][0][field].replace('拾豆里', '一豆里')
+        check(two and dumps(config) in (dumps(base), dumps(original)), '请核对首批正式实验的冻结设置。')
     for key in ('label', 'title', 'consent', 'contact'):
         words(config[key], 3000 if key == 'consent' else 300)
     check(config['adult_only'] is True, '本次预测试仅限成年人。')

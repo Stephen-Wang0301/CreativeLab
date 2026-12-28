@@ -2,7 +2,7 @@
 
 import secrets
 from .errors import StudyError
-from .pilot_protocol import NAMES, two_stage
+from .pilot_protocol import NAMES, two_stage, coffee_brand
 
 
 def image_allowed(state):
@@ -31,7 +31,8 @@ def suspend_view(state, now):
 
 
 def task(protocol, m):
-    return next(t for t in protocol['main_briefs'] if t['id'] == m['brief'])
+    brief = next(t for t in protocol['main_briefs'] if t['id'] == m['brief'])
+    return coffee_brand(brief) if two_stage(protocol) else brief
 
 
 def questions(protocol, s):
@@ -63,6 +64,10 @@ def view(study, result, s, protocol):
     result.update(work=s['work'], elapsed=elapsed(s, result['now']), hidden='hidden_at' in s)
     if phase in ('pre', 'survey'):
         result.update(questions=questions(protocol, s), page=m.get('page', 0))
+        if two and phase == 'survey':
+            # Only change what participants read. Keep the frozen items and IDs for exports.
+            result['questions'] = [dict(q, text=q['text'].replace('创作意图', '构思').replace('意图', '构思'))
+                                   for q in result['questions']]
         if m.get('page') == 2:
             result['intentions'] = m['I0']
         if m.get('page') == result['post_pages']:
@@ -77,6 +82,11 @@ def view(study, result, s, protocol):
         diagram=protocol['flow'].get('diagram'),
     )
     if phase == 'initial':
+        if two:
+            result['instructions'] = dict(result['instructions'],
+                goals='你的初步构思是什么？',
+                hint='请你用三个简短的词语或句子，记录你希望这张商品主图呈现的不完全相同，且可以同时成立的想法',
+                draft='请你撰写生成图片的提示词初稿')
         return result
     n = m['round']
     result.update(
@@ -94,7 +104,7 @@ def view(study, result, s, protocol):
     if s.get('retain_first') and n == 1:
         result['retain_first'] = True
         if phase == 'generate' and m.get('order') == 'advice_first' and m.get('choice'):
-            result.update(locked_choice=m['choice']['S'], own=m['H1'], suggestion=m['advice'],
+            result.update(locked_choice=m['choice']['S'], own=m['H1'], suggestion=info['advice'],
                           labels=protocol['flow']['choice_labels'])
     if phase == 'advice' or phase == 'compose' and m.get('choice', {}).get('round') == n:
         result.update(
@@ -138,7 +148,7 @@ def normalize(protocol, s, content, submit):
     if s['phase'] == 'initial':
         out.update({k: word(k, protocol['instructions']['goal_limit']) for k in ('i1', 'i2', 'i3')})
         if submit and len({''.join(out[k].split()).casefold() for k in ('i1', 'i2', 'i3')}) != 3:
-            raise StudyError('请填写三条不同的创作意图。')
+            raise StudyError('请填写三个不同的构思。' if two_stage(protocol) else '请填写三条不同的创作意图。')
     return out
 
 

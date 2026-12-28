@@ -138,6 +138,9 @@ class Study:
                     'editor_version': saved_draft['token'] if saved_draft else str(record['revision'] or 0),
                     'draft': create_initial(), 'revisions': revisions, 'image_provider': self.image_name,
                     'next_version': release_info(version_info(mode, max((r['version_no'] for r in revisions), default=0)+1), FEATURE_VERSION)['release_code']}
+            for config in (active['protocol'] if active else None, result['saved_draft']):
+                if pilot_protocol.two_stage(config):
+                    config['main_briefs'] = [pilot_protocol.coffee_brand(b) for b in config['main_briefs']]
             if self.online_formal and active:
                 result['quota'] = recruitment.status(db, active['id'], active['protocol'], history=True)
                 result['full'] = result['quota']['full']
@@ -332,6 +335,11 @@ class Study:
                     state.update(phase='pre',started=now,pilot=True)
                     if pilot_protocol.two_stage(protocol):
                         state['two_stage'] = True
+                        state['single_session'] = True
+                        if brief == 'coffee':
+                            material = next(b for b in protocol['main_briefs'] if b['id'] == brief)
+                            if pilot_protocol.coffee_brand(material) != material:
+                                state['main']['coffee_brand'] = '拾豆里'
                         if self.online_formal:
                             # The writer transaction covers both the draw and the new serial.
                             limits, used = quota['limits'], quota['used']
@@ -382,6 +390,8 @@ class Study:
             row = db.execute('SELECT * FROM participants WHERE (id=? OR participant_code=?) AND mode=?', (pid, pid, mode)).fetchone()
             if not row or not hmac.compare_digest(row['resume'], digest(code)):
                 raise StudyError('参与者编号或恢复码有误。', 403)
+            if json.loads(row['data']).get('single_session'):
+                raise StudyError('本次实验仅支持在原浏览器连续完成。', 409)
             personal = self.access.resolve(db, mode, invite)
             if personal and personal['participant'] != row['id']:
                 raise StudyError('这份个人邀请与所填编号不一致，请使用对应的邀请链接。', 403)
@@ -433,7 +443,7 @@ class Study:
         result['recovery_count'] = state.get('recovery_count', 0)
         result['pause'] = state.get('pause')
         result['page_draft'] = state.get('page_draft', {})
-        result['restart_allowed'] = row['mode'] == 'pilot'
+        result['restart_allowed'] = row['mode'] == 'pilot' and not state.get('two_stage')
         challenge = state.get('restart_challenge')
         result['restart_challenge'] = challenge
         if state.get('pilot'):
@@ -538,6 +548,9 @@ class Study:
             raise StudyError('操作类型无效。')
         if phase in TERMINAL:
             raise StudyError('本次实验已经结束。', 409)
+        # A legacy pause may still be continued. Never strand an already paused attempt.
+        if state.get('two_stage') and op in {'pause', 'withdraw', 'archive_exit', 'restart_prepare', 'restart_confirm'}:
+            raise StudyError('请在当前页面连续完成本次实验。', 409)
         if op in {'pause', 'continue', 'archive_exit', 'restart_prepare', 'restart_cancel', 'restart_confirm'}:
             return self.participation.handle(db, row, state, revision, body, now)
         if state.get('pause'):

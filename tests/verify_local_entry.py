@@ -33,7 +33,7 @@ class LocalEntry(unittest.TestCase):
             study.change_settings('pilot', dict(op='revision', protocol=protocol))
             return study.change_settings('pilot', dict(op='recruiting', value=True))['active']['id']
 
-        publish(pilot_protocol.template())
+        revision = publish(pilot_protocol.template1221() if phase == 'long_alias' else pilot_protocol.template())
         app, _ = create_apps(study, dict(access='local', quick=not live, stage_one_live=live,
                                          stage_one_demo=not live))
         self.addCleanup(study.previews.close)
@@ -53,6 +53,26 @@ class LocalEntry(unittest.TestCase):
             return post('local-test/join', invite, nonce=secrets.token_hex(16), consent=True,
                         adult=True, test_group='G2')['view']
 
+        if phase == 'long_alias':
+            from study.catalog import participant_code
+            def legacy(mode, version, number, quick, **kwargs):
+                return participant_code(mode, version, number, quick)
+            with patch('study.storage.participant_code', side_effect=legacy):
+                old = join()
+            self.assertRegex(old['participant_code'], r'-V[0-9]{4}-P[0-9]{6}$')
+            switch = post('entry')['local_switch']
+            self.assertTrue(switch['compact_upgrade'])
+            self.assertEqual(switch['target_revision'], revision)
+            self.assertEqual(store.db.execute('SELECT count(*) FROM participants').fetchone()[0], 1)
+            fields = dict(target_revision=revision, previous_id=old['id'])
+            token = post('repeat', **fields)['invite']
+            current = join(token)
+            self.assertRegex(current['participant_code'], r'-V[0-9]{2}-P[0-9]{3}$')
+            self.assertEqual(post('entry')['view']['id'], current['id'])
+            self.assertEqual(store.db.execute('SELECT participant_code FROM participants WHERE id=?',
+                                              (old['id'],)).fetchone()[0], old['participant_code'])
+            transport.assert_not_called()
+            return
         old = join()
         if phase in ('unused', 'withdrawn'):
             post('action', op='withdraw', seq=old['seq'], command=secrets.token_hex(16))
@@ -106,12 +126,12 @@ class LocalEntry(unittest.TestCase):
         transport.assert_not_called()
 
     def test_simulated(self):
-        for phase in ('unused', 'active', 'paused', 'withdrawn'):
+        for phase in ('unused', 'active', 'paused', 'withdrawn', 'long_alias'):
             with self.subTest(phase=phase):
                 self.scenario(False, phase)
 
     def test_live(self):
-        for phase in ('unused', 'active', 'paused', 'withdrawn'):
+        for phase in ('unused', 'active', 'paused', 'withdrawn', 'long_alias'):
             with self.subTest(phase=phase):
                 self.scenario(True, phase)
 

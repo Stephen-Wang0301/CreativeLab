@@ -37,7 +37,7 @@ class TestCatalog(unittest.TestCase):
             batch = folder/'batches/pilot/v0.4'
             (batch/'releases').mkdir(parents=True)
             (batch/'protocol.json').write_text(json.dumps(dict(id=17,version_code='0.4',
-                protocol=dict(schema='creative-2s-v1', main_briefs=['一豆里']))),'utf8')
+                protocol=dict(schema='creative-2s-v1', main_briefs=['拾豆里']))),'utf8')
             for version in ['0.4.2','0.4.10']:
                 (batch/'releases'/(version+'.json')).write_text('{}', 'utf8')
             if family == 'Q':

@@ -212,7 +212,8 @@ def relay(env, start, origin, name, path, channel):
         return reject(413, '提交内容过大。')(env, start)
     headers = {'Host':urlsplit(origin).netloc, 'X-Pilot-Gate':channel,
                'X-Pilot-Testing':'1' if testing else '0'}
-    for k in ('Cookie','X-Study-Invitation','X-Study-Request','Origin','X-Study-Test','Accept'):
+    for k in ('Cookie','X-Study-Invitation','X-Study-Request','Origin','X-Study-Test','Accept',
+              'User-Agent','Sec-CH-UA-Mobile'):
         key = 'HTTP_' + k.upper().replace('-', '_')
         if env.get(key):
             headers[k] = env[key]

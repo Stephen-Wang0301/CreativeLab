@@ -99,9 +99,27 @@ class FormalRecruitment(unittest.TestCase):
         from study.catalog import participant_code
         def legacy(mode, version, number, quick, **kwargs):
             return participant_code(mode, version, number, quick)
+        def claim_and_check():
+            join = self.study.join
+            issued = []
+            def capture(*args, **kwargs):
+                result = join(*args, **kwargs)
+                issued.append(result)
+                return result
+            with patch.object(self.study, 'join', side_effect=capture):
+                answer = self.claim(self.enter()).json
+            self.assertNotIn('resume', answer)
+            pid, code, _ = issued[0]
+            alias = answer['view']['participant_code']
+            result = self.post(self.public.test_client(), self.path+'resume', id=alias, code=code)
+            self.assertEqual(result.status_code, 409)
+            # Emulate a record from before the single-session change.
+            with self.store.transaction() as db:
+                db.execute("UPDATE participants SET data=json_remove(data,'$.single_session') WHERE id=?", (pid,))
+            return dict(participant_code=alias, code=code)
         with patch('study.storage.participant_code', side_effect=legacy):
-            old = self.claim(self.enter()).json['resume']
-        new = self.claim(self.enter()).json['resume']
+            old = claim_and_check()
+        new = claim_and_check()
         self.assertEqual(old['participant_code'], 'S1-V0001-P000001')
         self.assertEqual(new['participant_code'], 'S1-V01-P002')
         for identity in (old, new):
@@ -111,6 +129,14 @@ class FormalRecruitment(unittest.TestCase):
             self.assertEqual(result.status_code, 200)
             self.assertEqual(result.json['view']['participant_code'], identity['participant_code'])
         self.assertEqual(participant_code('formal', 100, 1000, compact=True), 'S1-V100-P1000')
+
+    def test_phone_cannot_reserve_or_join(self):
+        client = self.public.test_client()
+        client.environ_base['HTTP_USER_AGENT'] = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)'
+        self.assertEqual(self.post(client, self.path+'entry', invite=self.invite).status_code,403)
+        self.assertEqual(self.claim(client).status_code,403)
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM participants').fetchone()[0],0)
+        self.assertEqual(self.claim(self.enter()).json['view']['participant_code'],'S1-V01-P001')
 
     def test_one_browser_claim_and_no_retest(self):
         c=self.enter()
@@ -126,8 +152,8 @@ class FormalRecruitment(unittest.TestCase):
         self.assertEqual(first['participant_code'],'S1-V01-P001')
         self.assertEqual(self.claim(c).json['view']['id'],first['id'])
         self.assertEqual(self.post(c,self.path+'entry',invite=self.invite).json['view']['id'],first['id'])
-        self.assertEqual(self.post(c,self.path+'action',op='pause',seq=first['seq'],command=secrets.token_hex(24)).status_code,200)
-        self.assertEqual(self.post(c,self.path+'action',op='restart_prepare',seq=first['seq']+1,command=secrets.token_hex(24)).status_code,409)
+        for op in ('pause', 'restart_prepare', 'withdraw'):
+            self.assertEqual(self.post(c,self.path+'action',op=op,seq=first['seq'],command=secrets.token_hex(24)).status_code,409)
         self.assertEqual(self.post(self.admin,self.research+'settings',op='recruiting',value=False).status_code,200)
         online.seed_formal(self.store)
         self.assertFalse(self.study.landing('formal')['open'])

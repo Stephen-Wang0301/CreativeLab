@@ -42,7 +42,9 @@ def read_store(root, prefix, port, relative, *, mode='pilot'):
                 raise ValueError(f'{port} v{code} 的快照与数据库不一致。')
             protocol = snapshot['protocol']
             material = json.dumps(protocol.get('main_briefs'), ensure_ascii=False)
-            brand = next((b for b in ('一豆里', '珀里岚', '拾早') if b in material), None)
+            brand = next((b for b in ('拾豆里', '一豆里', '珀里岚', '拾早') if b in material), None)
+            if rev == current and brand == '一豆里':
+                brand = '拾豆里'
             schema = protocol.get('schema')
             title = {'creative-2s-v1': '两阶段', 'creative-3r-v1': '三轮'}.get(schema, '早期示例' if number == 1 else '其他方案')
             if brand:
@@ -111,6 +113,17 @@ def markdown(batches, stamp):
     return '\n'.join(lines)
 
 
+def compact_markdown(batches, stamp):
+    parts = []
+    for prefix, port, _ in STORES:
+        items = [b for b in batches if b['port'] == port]
+        total = sum(len(b['people']) for b in items)
+        done = sum(b['counts']['完成'] for b in items)
+        name = '模拟' if prefix == 'Q' else '真实'
+        parts.append(f'{name} {total} 条（完成 {done}）')
+    return '\n'.join([START, f'{stamp} 本机各批次合计，' + '，'.join(parts) + '。未领取的预约不计入。', END])
+
+
 def link(path, title):
     return '<a href="../' + quote(path.as_posix(), safe='/.-_') + '">' + escape(title) + '</a>'
 
@@ -145,8 +158,8 @@ def html(root, batches, stamp):
                             escape(person['enrolled']), escape(person['last']), files or '后台查看',
                             '　'.join(images) or item('images','图片目录') or '—'])
     links = []
-    for name, label in (('README.md','操作手册'), ('output/research/实验流程演示1221.pptx','流程 PPT'),
-                        ('output/research/实验数据与变量1221.docx','变量 Word'), ('output/research','研究材料'),
+    for name, label in (('README.md','操作手册'), ('output/research/实验流程演示1223.pptx','流程 PPT（1223）'),
+                        ('output/research/实验数据与变量1223.docx','变量 Word（1223）'), ('output/research','研究材料'),
                         ('output/research/历史版本','历史文档'), ('private/versions','代码快照'),
                         ('private/local-backups','本机备份')):
         if (root/name).exists():
@@ -202,7 +215,8 @@ def refresh(root):
         raise ValueError('项目或索引标记不完整，已保留原文件。')
     batches = collect(root)
     stamp = date.today().isoformat()
-    updated = text.split(START)[0] + markdown(batches,stamp) + text.split(END)[1]
+    render = compact_markdown if '<!-- pilot-summary:compact -->' in text else markdown
+    updated = text.split(START)[0] + render(batches, stamp) + text.split(END)[1]
     page = html(root, batches, stamp)
     if path.read_text('utf-8-sig') != text:
         raise ValueError('README 刚被修改，请再次刷新。')

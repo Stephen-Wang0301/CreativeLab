@@ -95,6 +95,14 @@ class Invitations:
             return None, None
         return row, personal if personal and not personal['participant'] else None
 
+    def _old_local_alias(self, db, source, revision):
+        # Old local repeat reservations may predate the short format even within v0.4.
+        # Keep the reservation intact for explicit links. Only a bare local URL upgrades.
+        from .pilot_protocol import two_stage
+        return (not self.study.online_pilot and source['revision'] == revision
+                and re.fullmatch(r'[QL]-S0-V\d{4}-P\d{6}', source['participant_code']) is not None
+                and two_stage(self.store.revision(db, revision)['protocol']))
+
     def local_upgrade(self, token, invite):
         """Read-only decision for the bare local pilot URL. Never advance the old attempt."""
         from .pilot_protocol import is_pilot
@@ -105,9 +113,14 @@ class Invitations:
             if not current or not is_pilot(self.store.revision(db, current)['protocol']):
                 return None
             row, pending = self._local_source(db, token, invite)
-            if not row or (pending or row)['revision'] == current:
+            if not row:
+                return None
+            compact = self._old_local_alias(db, pending or row, current)
+            if (pending or row)['revision'] == current and not compact:
                 return None
             switch = dict(target_revision=current, previous_id=None)
+            if compact:
+                switch['compact_upgrade'] = True
             if not pending:
                 state = json.loads(row['data'])
                 switch.update(previous_id=row['id'], participant_code=row['participant_code'],
@@ -127,9 +140,10 @@ class Invitations:
                 raise StudyError('本机测试记录已变化，请刷新页面。', 409)
             if target_revision is None:
                 if unused or json.loads(row['data'])['phase'] not in ('done', 'withdrawn'):
-                    raise StudyError('请先完成本次测试。进行中可使用暂停菜单。', 409)
+                    raise StudyError('请先完成本次测试。', 409)
             elif (type(target_revision) is not int or target_revision != revision
-                  or (unused or row)['revision'] == revision):
+                  or ((unused or row)['revision'] == revision and
+                      not self._old_local_alias(db, unused or row, revision))):
                 raise StudyError('版本已变化，请刷新后重新确认。', 409)
             previous_id = row['id']
             if not current['recruiting'] or not revision:
@@ -147,9 +161,10 @@ class Invitations:
                 invitation TEXT PRIMARY KEY REFERENCES invitations(id))''')
             pending = db.execute('''SELECT i.* FROM invitations i JOIN demo_repeats r ON r.invitation=i.id
                 WHERE r.previous=? AND i.revision=? AND i.participant IS NULL AND i.disabled=0''',
-                (previous_id, revision)).fetchone()
-            if pending:
-                return self.token(pending)
+                (previous_id, revision))
+            for reservation in pending:
+                if not self._old_local_alias(db, reservation, revision):
+                    return self.token(reservation)
             invitation = self.create('pilot', revision=revision, db=db)
             db.execute('INSERT INTO demo_repeats VALUES (?,?)', (previous_id, invitation['id']))
             return invitation['token']

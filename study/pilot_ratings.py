@@ -11,7 +11,7 @@ from flask import Response, jsonify, request, send_from_directory
 
 from .errors import StudyError
 from .pilot_jobs import SAFE
-from .pilot_protocol import two_stage
+from .pilot_protocol import two_stage, coffee_brand
 from .pilot_provider import illustration
 from .storage import dumps, timestamp
 
@@ -35,7 +35,7 @@ TASKS = {'x2_' + role: role for role in QUESTIONS}
 
 
 def _product(brief):
-    return brief['title'] + ' · 200 克'
+    return coffee_brand(brief)['title'] + ' · 200 克'
 
 
 def _values(role, score):
@@ -211,7 +211,7 @@ def _view(store, key):
         config = _batch(store.db, link['revision'])
         person, _ = _current(store, link, check_image=False)
         task = json.loads(person['data'])['main']['brief']
-        brief = next(item for item in config['main_briefs'] if item['id'] == task)
+        brief = coffee_brand(next(item for item in config['main_briefs'] if item['id'] == task))
         if role == 'expert':
             result['brief'] = brief['brief']
         else:

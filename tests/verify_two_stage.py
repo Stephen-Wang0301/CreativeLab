@@ -64,6 +64,8 @@ class TwoStages(unittest.TestCase):
         self.assertEqual(len(self.v['questions']), 5)
         self.do('submit',content={q['id']:q['options'][0] for q in self.v['questions']})
         self.assertEqual(self.v['round'],1)
+        self.assertEqual(self.v['instructions']['goals'],'你的初步构思是什么？')
+        self.do('submit',expect=400,content=dict(i1='重复', i2='重复', i3='色彩', prompt='独立构思'))
         cmd=self.do('submit',content=dict(i1='味道', i2='粗粝质感', i3='色彩', prompt='独立构思'))
         self.assertEqual(self.post('action',**cmd).status_code,200)
         self.assertEqual(len(self.study.jobs.entries(self.store.db,self.v['id'])),1)
@@ -93,7 +95,7 @@ class TwoStages(unittest.TestCase):
         self.assertEqual(self.v['phase'],'generate')
         if self.v.get('locked_choice'):
             self.assertEqual(self.v['own'],'独立构思')
-            self.assertIn('一豆里咖啡豆',self.v['suggestion'])
+            self.assertIn('拾豆里咖啡豆',self.v['suggestion'])
             self.do('choose',expect=409,choice='own')
         else:
             self.assertNotIn('suggestion',self.v)
@@ -103,9 +105,9 @@ class TwoStages(unittest.TestCase):
         self.do('loaded',job=r['job'])
         self.do('shown',job=r['job'])
         self.now+=2
-        self.do('pause')
-        self.now+=50
-        self.do('continue')
+        for op in ('pause', 'withdraw', 'archive_exit', 'restart_prepare', 'restart_confirm'):
+            self.do(op, expect=409)
+        self.do('view_tick',job=r['job'],visible=True)
         self.assertEqual(self.v['viewed'],2)
         self.do('background')
         self.now+=65

@@ -8,6 +8,10 @@
   const h=s=>el("h2",{},s);
   const list=items=>el("ol",{class:"pr-intent"},items.map(x=>el("li",{},x)));
   const choices=["own","ai","blank"];
+  const agreement={
+    5:["非常不同意","不同意","中立","同意","非常同意"],
+    7:["非常不同意","不同意","有点不同意","中立","有点同意","同意","非常同意"]
+  };
   const numeral=["","一","二","三"];
   const visible=node=>{
     const b=node.getBoundingClientRect();
@@ -73,7 +77,7 @@
         const scale="scaleX("+((reduced?value:left)/total)+")";
         if(fill.style.transform!==scale)fill.style.transform=scale;
         const msg=advancing || !left || displayed>=seen+3.25 ? "正在确认查看时间…"
-          : watching?"稍作等待进入实验后续阶段":"查看暂停，请将图片移回可见区域";
+          : watching?"稍作等待进入实验后续阶段":"请将图片移回可见区域以继续计时";
         if(hint.textContent!==msg)hint.textContent=msg;
         if(!pending && !advancing){
           if(watching && !left && seen>=total && now>=next){
@@ -134,26 +138,29 @@
     }
     if(phase==="pre" || phase==="survey") {
       const pre=phase==="pre";
-      const names=two?["基本情况","回顾创作过程","回看最初的意图","看看你的最终作品"]:["基本情况","回想前两轮创作","回看最初的意图","回顾三轮创作","看看你的最终作品"];
-      const subtitle=two?["请选择最符合你情况的选项。","请回想两个阶段的完整创作过程。","请对照最初的三条意图，回想第二阶段的修改。","请根据你对最终作品的感受回答。"]:["请选择最符合你情况的选项。","请把第一轮和第二轮放在一起考虑。","请对照你最初写下的三条意图，回想前两轮的修改。","请根据整个创作过程回答。","请根据你对第三轮作品的感受回答。"];
+      const names=two?["基本情况","回顾创作过程","回看最初的构思","看看你的最终作品"]:["基本情况","回想前两轮创作","回看最初的意图","回顾三轮创作","看看你的最终作品"];
+      const subtitle=two?["请选择最符合你情况的选项。","请回想两个阶段的完整创作过程。","请对照最初的三个构思，回想第二阶段的修改。","请根据你对最终作品的感受回答。"]:["请选择最符合你情况的选项。","请把第一轮和第二轮放在一起考虑。","请对照你最初写下的三条意图，回想前两轮的修改。","请根据整个创作过程回答。","请根据你对第三轮作品的感受回答。"];
       const head=div("stack-sm",cap(pre?"开始前 · "+s.questions.length+" 题":"创作回顾 · "+s.page+" / "+(s.post_pages||4)),el("h1",{},names[s.page]),text(subtitle[s.page],"subtle"));
       form.classList.add("pr-question");
       if(s.intentions) form.append(div("panel",list(s.intentions)));
       for (const q of s.questions) {
         const options=el("div",{class:q.options?"pr-opts":"pr-scale"});
+        const anchors=two && !pre && !q.options && agreement[q.scale];
+        if(anchors)options.classList.add("pr-anchored");
         const values=q.options || Array.from({length:q.scale},(_,i)=>i+1);
         for (const v of values) options.append(el("label",{},el("input",{type:"radio",required:true,
-            name:q.id,value:String(v),checked:s.work[q.id]===v}),el("span",{},v)));
+            name:q.id,value:String(v),checked:s.work[q.id]===v}),el("span",{},v,
+            anchors && el("small",{},anchors[v-1]))));
         const ends=q.scale===9?["非常低","非常高"]:["非常不同意","非常同意"];
-        form.append(el("fieldset",{},el("legend",{},q.text),options,!pre && div("card-heading hint",ends.map(x=>el("span",{},x)))));
+        form.append(el("fieldset",{},el("legend",{},q.text),options,!pre && !anchors && div("card-heading hint",ends.map(x=>el("span",{},x)))));
       }
       form.append(submit(pre?"阅读任务书":s.page===(s.post_pages||4)?"提交问卷":"继续"));
       register(form,()=>Object.fromEntries([...form.querySelectorAll("input:checked")].map(x=>[x.name,pre?x.value:Number(x.value)])),status);
-      root.append(head,s.final?div("pr-grid",img(s.final,s.stages||3),card(form)):card(form));
+      root.append(head,s.final?div(two?"pr-grid pr-final-survey":"pr-grid",img(s.final,s.stages||3),card(form)):card(form));
       return [root];
     }
-    const briefCopy=two && s.brief.brief==="请为「一豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋 200 克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，让他们对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
-      ? "请为「一豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋200克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
+    const briefCopy=two && s.brief.brief==="请为「拾豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋 200 克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，让他们对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
+      ? "请为「拾豆里」咖啡豆设计一张正方形的电商商品主图。这款咖啡豆每袋200克，面向日常饮用咖啡的消费者。商家希望这张图片能吸引顾客的注意，对这款咖啡豆产生购买兴趣。\n\n请采用写实商品广告风格。画面呈现什么、如何呈现、突出什么，由你决定。"
       : s.brief.brief;
     const brief=div("stack",cap("创作任务"),h(s.brief.title),
       div("pr-brief-copy",briefCopy.split(/\r?\n\s*\r?\n/).map(part=>text(part))));
@@ -165,13 +172,15 @@
     if(phase==="initial") {
       if(two)root.append(strip);
       form.append(h(s.instructions.goals),text(s.instructions.hint,"subtle"),
-        ...[1,2,3].map(n=>input("i"+n,"意图 "+n,s.instructions.goal_limit)),el("hr",{class:"divider"}),
-        input("prompt",s.instructions.draft),text(two?"提交后将用这段文字生成第一张图。":"确认后仍可查看初始提示词。下一步进入第一轮，本页不生成图片。","hint"),submit(s.initial_button));
+        ...[1,2,3].map(n=>input("i"+n,(two?"构思":"意图 ")+n,s.instructions.goal_limit)),el("hr",{class:"divider"}),
+        input("prompt",s.instructions.draft));
+      if(!two)form.append(text("确认后仍可查看初始提示词。下一步进入第一轮，本页不生成图片。","hint"));
+      form.append(submit(s.initial_button));
       bind();
       root.append(div("pr-grid",div("card brief pr-sticky",brief),card(form)));
       return [root];
     }
-    const refs=div("stack-sm",reference("任务书","task",brief),reference("我的三条意图","intentions",list(s.intentions)),reference(two?"第一阶段提示词":"我的初始提示词","initial",text(s.initial)));
+    const refs=div("stack-sm",reference("任务书","task",brief),reference(two?"我的三个构思":"我的三条意图","intentions",list(s.intentions)),reference(two?"第一阶段提示词":"我的初始提示词","initial",text(s.initial)));
     const feed=div("stack");
     root.append(strip,div("pr-layout",div("pr-sticky stack",h(s.brief.title),refs),feed));
     const pair=()=>div("stack pr-pair",div("stack-sm pr-own",cap("我的提示词"),text(s.own)),
@@ -218,7 +227,7 @@
           const message = ["http_402","account_balance"].includes(s.service_hold) ? "请检查千问账户余额。" : "请核对千问密钥及模型权限。";
           box.append(h("生图服务已暂停"),text(message+" 提示词已保存，核对后可在本机研究后台恢复队列。"));
         } else if(two && n===1 && s.status==="review"){
-          box.append(h("第一阶段提示词未通过图片服务审核"),text("请点击顶部的退出实验，再领取新编号重新开始。"));
+          box.append(h("第一阶段提示词未通过图片服务审核"),text("请将本页实验编号提供给研究人员。"));
         } else if(s.status==="review"){
           box.append(h("这段文字未通过图片服务的内容审核"),text("请调整提示词后再提交。"),
             button("返回修改",()=>act("revise",{job:r.job}),"primary"));
@@ -237,8 +246,8 @@
       const options=choices.map((key,i)=>button(s.labels[i],()=>act("choose",{choice:key}),"secondary",{disabled:true,"data-choice":key}));
       const drafts=pair();
       const guide=two ? el("p",{class:"hint pr-choice-guide"},
-        el("span",{class:"pr-beside"},"左侧"),el("span",{class:"pr-above"},"上方"),
-        "是AI建议的提示词与你本人提交的提示词初稿，请选择编辑起点，你还有一次修改并提交提示词生图的机会。")
+        "请你阅读",el("span",{class:"pr-beside"},"左侧"),el("span",{class:"pr-above"},"上方"),
+        "AI建议的提示词，选择修改提示词的起点。")
         : text("选择后，你可以自由修改提示词。","hint");
       const section=card(cap(round+" · 选择编辑起点"),div("pr-options",drafts,
         div("stack pr-choice-panel",h("从哪里继续？"),guide,options,err)));
@@ -250,11 +259,13 @@
       if(s.suggestion) form.append(reference("查看我的提示词和AI建议","advice",pair()));
       const remind=text("如果已经写好，可以提交生成。你也可以继续修改。","notice inset");
       remind.hidden=true;
-      form.append(input("prompt",round+"提示词"),text(s.instructions.edit,"hint"),remind,submit(s.buttons));
+      form.append(input("prompt",round+"提示词"));
+      if(!two)form.append(text(s.instructions.edit,"hint"));
+      form.append(remind,submit(s.buttons));
       bind();
       const guide=two && n===2 && el("p",{class:"pr-edit-guide"},
-        s.suggestion?"本阶段，请你在上一轮选择的基础上，":"本阶段，请你在第一阶段提示词的基础上，",
-        "继续自由编辑你的提示词，提交后将生成",el("strong",{class:"pr-emphasis"},"最终"),"作为成品的商品主图。");
+        s.suggestion?"请你在上一阶段选择的基础上，":"请你在第一阶段提示词的基础上，",
+        "继续自由编辑提示词。本次提交后系统会生成商品主图，作为你本次实验的最终作品。");
       const box=card(cap(round+" · 编辑"),guide,form);
       box.classList.add("pr-current-card");
       feed.append(box);

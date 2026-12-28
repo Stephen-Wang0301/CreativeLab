@@ -1,6 +1,14 @@
 (() => {
   "use strict";
   const {el, api: requestApi, identifier, notice, button, field, copyText} = window.Creative;
+  // Some phones request the desktop site. Check physical screen size, not window width.
+  if (!location.pathname.includes("/research/preview/") &&
+      (navigator.userAgentData?.mobile || (navigator.maxTouchPoints > 0 &&
+        Math.min(screen.width, screen.height) <= 540 && matchMedia("(pointer: coarse)").matches))) {
+    document.body.className = "phone-block";
+    document.body.replaceChildren(el("h1", {}, "实验不支持手机参与，请切换到个人电脑完成"));
+    return;
+  }
   const workspace = document.getElementById("workspace");
   const idNode = document.getElementById("participant-id");
   const exitButton = document.getElementById("exit");
@@ -170,7 +178,7 @@
     api(endpoint + "state").then((view) => {
       if (state === reading && !actionBusy && !savePromise) applyState(view);
     }).catch((error) => {
-      if (error.status === 401) notice("会话已失效。请刷新页面，用恢复码继续。", "error");
+      if (error.status === 401) notice(state?.two_stage ? "会话已失效，请联系研究人员。" : "会话已失效。请刷新页面，用恢复码继续。", "error");
       else if (!editor?.dirty) setSave(error.message, true);
     }).finally(() => { requestState = false; });
   }
@@ -347,6 +355,11 @@
   }
 
   function pauseMenu() {
+    if (state.two_stage) {
+      showPause(p("此记录在之前的版本中已暂停。继续后请一次完成。"),
+        [button("继续实验", () => control("continue"), "primary")], "继续旧版实验");
+      return;
+    }
     const saved = state.pause.archived;
     const remaining = state.pause.remaining;
     showPause(el("div", {class: "stack-sm"},
@@ -396,6 +409,7 @@
 
   async function control(op, extra = {}) {
     if (actionBusy || !state || terminal.has(state.phase)) return;
+    if (state.two_stage && !["continue", "restart_cancel"].includes(op)) return;
     actionBusy = true;
     clearTimeout(saveTimer);
     const oldEditor = editor;
@@ -644,9 +658,8 @@
     saveNotice = null;
     idNode.hidden = false;
     idNode.textContent = "版本 " + (state.release_code || state.version_code) + " · " + (state.participant_code || state.id);
-    exitButton.hidden = terminal.has(state.phase);
-    pauseButton.hidden = terminal.has(state.phase);
-    document.title = state.title + " · 受试者端";
+    exitButton.hidden = pauseButton.hidden = !!state.two_stage || terminal.has(state.phase);
+    document.title = state.title + " · 被试者端";
     let nodes;
     if (terminal.has(state.phase)) {
       const titles = {done: state.pilot ? "实验结束，感谢您的参与！" : "实验已提交", withdrawn: "已退出实验", incomplete: "本次实验未完成", restarted: "原任务已存档"};
@@ -757,26 +770,29 @@
   function landing(view) {
     const twoStage = view.pilot && view.two_stage;
     const consentCopy = twoStage && view.consent === "本研究关注数字创作体验。你将填写基本情况，写下三条意图，分两个阶段创作两张图片，最后回顾创作体验。平台以匿名编号保存文字、操作时间、选择、图片与问卷。最终作品将由其他人独立评价。真实生图时，提示词将发送给外部图像服务，请勿填写个人信息。参与自愿，可暂停或退出。"
-      ? "实验平台以匿名编号保存文字、操作时间、选择、图片与问卷。\n\n生成图片时，提示词将发送给外部文生图大语言模型，请勿填写个人信息。\n\n自愿参与，如不想继续参加可以直接退出。"
+      ? "实验平台以匿名编号保存文字、选择、图片与问卷。\n\n生成图片时，提示词将发送给外部文生图大语言模型，请勿填写个人信息。\n\n自愿参与，如不想继续参加可以直接退出。"
       : view.consent;
     const key = el("input", {name: "invite", required: true, maxlength: 96, autocomplete: "off", spellcheck: "false"});
     key.value = activeInvite;
     if (view.reserved_code || (view.pilot && (activeInvite || localStageOne))) key.type = "hidden";
     const consent = el("input", {type: "checkbox", name: "consent", required: true});
     const adult = el("input", {type: "checkbox", name: "adult", required: true});
-    const form = el("form", {class: "stack"}, localPicker && liveGroupOptions(view.two_stage), el("h2", {}, "开始前请确认"),
-      formalCohort && !twoStage && p("每人限参与一次。领取编号后，请使用当前浏览器继续实验，并保存好恢复码。", "hint"),
-      p(consentCopy || "请使用研究人员发送的邀请链接。", "readable subtle"),
+    const info = p(consentCopy || "请使用研究人员发送的邀请链接。", "readable subtle");
+    const form = el("form", {class: twoStage ? "stack-sm entry-confirm" : "stack"},
+      localPicker && liveGroupOptions(view.two_stage),
+      !twoStage && [el("h2", {}, "开始前请确认"),
+        formalCohort && p("每人限参与一次。领取编号后，请使用当前浏览器继续实验，并保存好恢复码。", "hint"), info],
       view.adult_only && el("label", {class: "choice"}, adult, "我已满 18 周岁。"),
       el("label", {class: "choice"}, consent, "我已阅读知情说明，自愿参与这项研究。"),
       view.reserved_code ? el("div", {class: "panel stack-sm"},
         p("对应参与编号 " + view.reserved_code, "mono"), key) : key.type==="hidden" ? key : field("邀请口令", key),
-      row(el("button", {type: "submit", class: "button primary"}, localLive ? "同意并开始真实生图测试" : "同意并领取参与者编号")));
+      twoStage ? el("button", {type: "submit", class: "entry-action entry-start"}, "同意并领取编号开始实验") :
+        row(el("button", {type: "submit", class: "button primary"}, localLive ? "同意并开始真实生图测试" : "同意并领取参与者编号")));
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (busyLanding) return;
       busyLanding = true;
-      const submit = form.querySelector("button");
+      const submit = form.querySelector('button[type="submit"]');
       submit.disabled = true;
       notice("");
       try {
@@ -797,7 +813,7 @@
         const answer = formalCohort && navigator.locks ?
           await navigator.locks.request("creative-formal-entry"+mount, submitEntry) : await submitEntry();
         applyState(answer.view, true);
-        if (answer.resume) saveCredentials(answer.resume);
+        if (answer.resume && !answer.view.two_stage) saveCredentials(answer.resume);
       } catch (error) {
         notice(error.message, "error");
       } finally {
@@ -819,37 +835,38 @@
         notice(error.message, "error");
       } finally { busyLanding = false; }
     });
-    const side = card("brief", el("h2", {}, view.pilot ? "你的创作流程" : "你将完成两项创意任务"),
-      view.pilot ? el("ol", {}, (view.two_stage ? [
-        "阅读实验任务，写下三条创作意图和提示词初稿。",
-        "阅读AI建议的提示词，选择编辑提示词的起点，完成提示词修订。",
-        "提交提示词初稿、以及第2次修订后的提示词后均会生成一张图片。",
-        "浏览最终创意作品，填写创作体验问卷。"
-      ] : ["阅读任务，写下初始提示词", "连续创作三轮，每轮生成一张图", "回顾创作体验"]).map(x=>el("li",{},x))) :
-      el("ol", {}, el("li", {}, "构思并编辑一份视觉方案。"), el("li", {}, "根据新简报写下两条构思和最终提案。")),
-      twoStage ? p("请预留约20分钟时间连续完成本实验。", "subtle") :
-        p("请预留约 20 分钟，准备连续完成。已保存的内容可通过匿名编号和恢复码找回。", "subtle"),
-      twoStage && p("实验中如需暂停请点击右上方按钮，已保存的内容可通过匿名编号和恢复码在下方找回。", "subtle"),
-      el("details", {class: "panel"}, el("summary", {}, "我已有编号，恢复进度"), resume),
-      view.contact && p(view.contact, "hint readable"));
+    const unavailable = internal && !localPicker ?
+      ["请使用完整内测链接", "请从在线导航或研究后台打开对应的内测入口。"] :
+      view.open && formalCohort && !activeInvite ?
+      ["请使用完整邀请链接", "请从研究人员发来的链接进入。"] :
+      !view.open ? [view.full ? "本次实验名额已满" : "当前未开放新报名", twoStage ? "" : "已有参与者可使用恢复码继续。"] : null;
+    const enrollment = unavailable ?
+      [el(twoStage ? "h3" : "h2", {}, unavailable[0]), !!unavailable[1] && p(unavailable[1], "lede")] : form;
+    const flow = !twoStage && [el("h2", {}, view.pilot ? "你的创作流程" : "你将完成两项创意任务"),
+      view.pilot ? el("ol", {}, ["阅读任务，写下初始提示词", "连续创作三轮，每轮生成一张图", "回顾创作体验"].map(x=>el("li",{},x))) :
+      el("ol", {}, el("li", {}, "构思并编辑一份视觉方案。"), el("li", {}, "根据新简报写下两条构思和最终提案。"))];
+    const sections = twoStage ? el("div", {class: "entry-sections stack"},
+      card("", el("h2", {}, "知情说明"), info),
+      card("", el("h2", {}, "开始前请确认"),
+        p("请预留约15分钟时间连续完成本实验。", "subtle"), enrollment)) :
+      el("div", {class: "two-columns"}, card(unavailable ? "" : "intro", enrollment),
+        card("brief", flow,
+          p("请预留约 20 分钟，准备连续完成。已保存的内容可通过匿名编号和恢复码找回。", "subtle"),
+          el("details", {class: "panel"}, el("summary", {}, "我已有编号，恢复进度"), resume),
+          view.contact && p(view.contact, "hint readable")));
     workspace.replaceChildren(
       el("div", {class: "section-top"}, el("div", {class: "stack-sm"}, label(mode === "pilot" ? "研究预试" : "研究邀请"),
         heading(view.title, formalCohort ? "用文字创作一张商品主图。" : mount && view.pilot ? (view.demo ? "在线演练 · 使用模拟图片" : "在线实测 · 千问 3.0 标准版 · 真实生图") : localLive ? "本机实测 · 千问 3.0 标准版 · 真实生图" :
           view.pilot ? (view.demo ? "本机演练 · 使用模拟图片" : "用文字创作一张商品主图。") : "请根据页面提示，完成两项简短的视觉创意活动。"),
         view.version_code && p("实验版本 " + (view.release_code || view.version_code), "mono subtle"),
-        localSwitch && p(localSwitch.previous_id ?
+        localSwitch && !localSwitch.compact_upgrade && p(localSwitch.previous_id ?
           "旧版测试 " + localSwitch.participant_code + " 的记录已保留。报名后将使用新编号。" :
           "上次的旧版预约尚未使用。本次可直接报名当前版本。", "hint"))),
-      el("div", {class: "two-columns"}, internal && !localPicker ?
-        card("", el("h2", {}, "请使用完整内测链接"), p("请从在线导航或研究后台打开对应的内测入口。已有编号可使用恢复码继续。","lede")) :
-        view.open && formalCohort && !activeInvite ?
-        card("", el("h2", {}, "请使用完整邀请链接"), p("请从研究人员发来的链接进入。已有编号可直接恢复进度。", "lede")) :
-        view.open ? card("intro", form) :
-        card("", el("h2", {}, view.full ? "本次实验名额已满" : "当前未开放新报名"), p("已有参与者可使用恢复码继续。", "lede")), side));
+      sections);
   }
 
   exitButton.addEventListener("click", () => {
-    if (!state || terminal.has(state.phase)) return;
+    if (!state || state.two_stage || terminal.has(state.phase)) return;
     const reason = el("textarea", {maxlength: 500, rows: 3});
     showDialog("确认退出本次实验", el("div", {class: "stack-sm"},
       p("退出后本次任务结束。已提交的信息按知情说明处理。"), field("退出原因（可选）", reason)),
@@ -857,7 +874,7 @@
   });
   pauseButton.addEventListener("click", () => control("pause"));
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || !state || terminal.has(state.phase) || event.isComposing) return;
+    if (event.key !== "Escape" || !state || state.two_stage || terminal.has(state.phase) || event.isComposing) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     if (!state.pause && !pauseDialog && !temporaryDialog?.getAttribute("aria-label")?.includes("恢复码")) control("pause");
@@ -895,7 +912,7 @@
       if (localStageOne && answer.local_invite) useInvite(answer.local_invite);
       localSwitch = localStageOne ? answer.local_switch || null : null;
       if (answer.view) applyState(answer.view, true);
-      else if (localSwitch?.previous_id && !terminal.has(localSwitch.phase)) {
+      else if (localSwitch?.previous_id && !localSwitch.compact_upgrade && !terminal.has(localSwitch.phase)) {
         const latest = answer.landing;
         workspace.replaceChildren(card("intro", label("本机预测试"),
           heading("还有一次旧版测试尚未完成",

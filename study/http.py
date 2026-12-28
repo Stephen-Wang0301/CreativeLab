@@ -19,6 +19,16 @@ from .pilot_jobs import SAFE
 from .pilot import image_allowed
 
 WEB = os.path.join(os.path.dirname(__file__), 'web')
+PHONE_NOTICE = '实验不支持手机参与，请切换到个人电脑完成'
+PHONE_AGENT = re.compile(r'iPhone|iPod|Windows Phone|Android.*Mobile|HarmonyOS.*Mobile|BlackBerry|Opera Mini|Mobi(?:le)? Safari', re.I)
+
+
+def phone_request():
+    agent = request.headers.get('User-Agent', '')
+    return (request.headers.get('Sec-CH-UA-Mobile') == '?1'
+            or ('iPad' not in agent and PHONE_AGENT.search(agent) is not None))
+
+
 REWARD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                           'private', 'participant-assets')
 IMAGE_FILE = re.compile(r'^r[12]-[12]-[a-f0-9]{24}\.(png|jpg|webp)$')
@@ -157,6 +167,17 @@ def create_apps(study, network, *, dashboard_key=None, online_tester=None):
 
     @public.before_request
     def public_scope():
+        # Reject before an invitation is resolved or a participant/session is created.
+        if request.path.startswith('/p/') and phone_request():
+            if request.endpoint != 'participant_home':
+                raise StudyError(PHONE_NOTICE, 403)
+            return Response(
+                '<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                '<title>数字创意实验 · 被试者端</title>'
+                '<link rel="stylesheet" href="/assets/pilot.css">'
+                f'<body class="phone-block"><h1>{PHONE_NOTICE}</h1></body></html>',
+                mimetype='text/html', headers={'Vary': 'User-Agent, Sec-CH-UA-Mobile'})
         if formal and (request.view_args or {}).get('mode', 'formal') != 'formal':
             raise StudyError('请使用研究人员提供的正式实验链接。', 404)
         if live and (request.remote_addr != '127.0.0.1' or (request.view_args or {}).get('mode', 'pilot') != 'pilot'):
@@ -351,7 +372,10 @@ def create_apps(study, network, *, dashboard_key=None, online_tester=None):
                 raise StudyError('请允许此网站使用 Cookie，重新打开邀请链接后继续。', 409)
         pid, code, token = study.join(mode, body, **options)
         view = study.view(mode, token)
-        response = jsonify(view=view, resume={'id': pid, 'code': code, 'participant_code': view['participant_code']})
+        if view.get('two_stage'):
+            response = jsonify(view=view)
+        else:
+            response = jsonify(view=view, resume={'id': pid, 'code': code, 'participant_code': view['participant_code']})
         return session_cookie(response, mode, token, body.get('invite'))
 
     @public.post('/p/<mode>/api/resume')

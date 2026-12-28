@@ -357,6 +357,9 @@ class Store:
         ]
         protocol = revision['protocol']
         main = next(x for x in protocol['main_briefs'] if x['id'] == state['main']['brief'])
+        if state['main'].get('coffee_brand') == '拾豆里':
+            from .pilot_protocol import coffee_brand
+            main = coffee_brand(main)
         timing = next((x for x in protocol.get('timing_briefs',[]) if x['id'] == state['timing'].get('brief')), None)
         extra = {}
         if state.get('pilot'):

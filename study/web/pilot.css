@@ -1,3 +1,29 @@
+.participant-shell:has(.entry-sections) {max-width:60rem;padding-top:clamp(1rem,3vw,2.3rem)}
+.entry-sections > .card {gap:.8rem;padding:clamp(1.1rem,3vw,1.65rem) clamp(1.1rem,3.4vw,2rem)}
+.phone-block {
+  display:grid;place-items:center;box-sizing:border-box;margin:0;min-width:0;
+  min-height:100vh;min-height:100dvh;padding:1.5rem;
+  color:#192e28;background:#f4f6f2;text-align:center;
+}
+.phone-block h1 {
+  max-width:11em;margin:0;font:bold clamp(1.45rem,6.8vw,2.2rem)/1.65 "SimSun",serif;
+  text-wrap:balance;letter-spacing:normal;
+}
+.entry-confirm .live-groups {margin:.2rem 0 .5rem}
+.entry-confirm .live-groups legend {font-size:1rem}
+.entry-action {
+  --entry-cream:#f8faf2;
+  display:flex;align-items:center;gap:.6rem;width:100%;min-height:3.25rem;
+  padding:.72rem 1rem;border:1px solid var(--primary);border-radius:.7rem;
+  font:inherit;font-weight:650;text-align:left;list-style:none;
+  background:var(--entry-cream);color:var(--primary);
+}
+.entry-action::before {
+  content:"";flex:none;border-block:.33rem solid transparent;border-left:.52rem solid currentColor;
+}
+.entry-start {background:var(--primary);color:var(--entry-cream);margin-top:.2rem}
+.entry-start:disabled {opacity:.6;cursor:wait}
+.entry-start:hover:not(:disabled) {background:var(--primary-hover)}
 .live-groups {min-width:0;border:0;padding:0;margin:0}
 .live-groups legend {font-size:1.28rem;font-weight:700;padding:0}
 .live-options {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.6rem;margin:.72rem 0}
@@ -64,6 +90,13 @@ body.participant:has(.pr-root) #message:not([hidden]) {position:sticky;top:130px
 .pr-question input[type=radio] {width:100%;height:100%;opacity:0;position:absolute;inset:0;cursor:pointer;margin:0}
 .pr-question label span {display:block;text-align:center;padding:.55rem .75rem;border:1px solid var(--line);border-radius:.6rem;color:var(--muted)}
 .pr-scale label span {padding:.55rem 0}
+.pr-question .pr-scale.pr-anchored {gap:.32rem}
+.pr-question .pr-anchored label span {height:100%;padding:.4rem 0;font-weight:600}
+.pr-anchored small {display:block;font-size:.89rem;line-height:1.5;font-weight:400}
+@media (max-width:1080px) {
+  .pr-final-survey {grid-template-columns:1fr}
+  .pr-final-survey .pr-img {max-height:36vh}
+}
 .pr-question input:checked+span {background:var(--primary);color:white;border-color:var(--primary)}
 .pr-question input:focus-visible+span,.pr-question label:hover span {outline:2px solid #95c2aa}
 .pr-strip {display:flex;gap:.65rem;align-items:center;justify-content:space-between}

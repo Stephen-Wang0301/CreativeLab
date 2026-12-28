@@ -67,6 +67,24 @@ class OnlineTests(unittest.TestCase):
         return self.client.post(path,base_url=self.origin,json=body,
             headers={'X-Study-Request':'1','X-Study-Test':test,'Origin':self.origin})
 
+    def test_phone_requests_stop_before_enrollment(self):
+        for name, (study, tester) in self.scopes.items():
+            for headers in ({'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)'},
+                            {'User-Agent': 'Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger'},
+                            {'Sec-CH-UA-Mobile': '?1'}):
+                page = self.client.get('/'+name+'/', base_url=self.origin, headers=headers)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn('实验不支持手机参与，请切换到个人电脑完成', page.text)
+                self.assertIn('/'+name+'/assets/pilot.css', page.text)
+                self.assertNotIn('participant.js', page.text)
+                for op in ('entry', 'local-test/join', 'repeat'):
+                    response = self.client.post('/'+name+'/test/p/pilot/api/'+op, base_url=self.origin,
+                        headers={**headers, 'X-Study-Test':tester,'Origin':self.origin,'X-Study-Request':'1'},
+                        json={'invite':'','consent':True,'adult':True,'test_group':'G1','nonce':secrets.token_hex(16)})
+                    self.assertEqual(response.status_code, 403)
+                    self.assertIn('实验不支持手机参与', response.json['error'])
+            self.assertEqual(study.store.db.execute('SELECT count(*) FROM participants').fetchone()[0], 0)
+
     def test_dashboard_session_has_distinct_scope_and_expires_on_logout(self):
         from itsdangerous import TimestampSigner
         sign=TimestampSigner(self.dashboard_key,salt='creative-dashboard-login')
